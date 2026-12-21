@@ -1,0 +1,2 @@
+feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version
+Torrens Test Feed,https://example.invalid/,EN,20270104,20270430,9001

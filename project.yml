@@ -1,0 +1,56 @@
+# XcodeGen spec. Generate the project with `xcodegen generate`; the
+# .xcodeproj is not committed.
+name: Torrens
+options:
+  bundleIdPrefix: app.torrens
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+packages:
+  TorrensKit:
+    path: Packages/TorrensKit
+  TorrensUI:
+    path: Packages/TorrensUI
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # Where the app looks for the newest timetable. Set once the GitHub repo
+    # exists: https://github.com/<owner>/<repo>/releases/latest/download/manifest.json
+    TORRENS_MANIFEST_URL: "https://example.invalid/torrens/manifest.json"
+targets:
+  Torrens:
+    type: application
+    platform: iOS
+    sources:
+      - App
+    dependencies:
+      - package: TorrensKit
+        product: TorrensCore
+      - package: TorrensKit
+        product: TorrensTimetable
+      - package: TorrensKit
+        product: TorrensUpdate
+      - package: TorrensUI
+        product: TorrensUI
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Torrens
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        TorrensManifestURL: $(TORRENS_MANIFEST_URL)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.torrens.Torrens
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  Torrens:
+    build:
+      targets:
+        Torrens: all
+    run:
+      config: Debug

@@ -1,0 +1,5 @@
+route_id,agency_id,route_short_name,route_long_name,route_desc,route_type,route_url,route_color,route_text_color,RouteGroup
+HILL,2,HILL,Hilltop to City,,2,,509E2F,ffffff,
+B1,5,B1,City to Hilltop Interchange,via King St and Queen St,3,,243E8C,ffffff,B1-B1X
+B1X,5,B1X,City to Hilltop Interchange (express),,3,,243E8C,ffffff,B1-B1X
+C9,10,C9,City to Farville,"Bookings required, please contact the operator.",701,,90489A,ffffff,

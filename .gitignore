@@ -1,0 +1,16 @@
+.DS_Store
+# Xcode / XcodeGen (the project is generated from project.yml)
+*.xcodeproj
+App/Info.plist
+DerivedData/
+xcuserdata/
+*.xcresult
+# SwiftPM
+.build/
+.swiftpm/
+# Python
+__pycache__/
+*.pyc
+# Pipeline output
+/dist/
+/build/

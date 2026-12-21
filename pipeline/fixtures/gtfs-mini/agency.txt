@@ -1,0 +1,4 @@
+agency_id,agency_name,agency_url,agency_timezone,agency_lang
+2,Mini Rail,https://example.invalid/,Australia/Adelaide,EN
+5,Mini Bus,https://example.invalid/,Australia/Adelaide,EN
+10,Mini Coach,https://example.invalid/,Australia/Adelaide,EN

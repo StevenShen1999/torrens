@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "feed_version": 9001,
+  "valid_from": "2027-01-04",
+  "valid_to": "2027-04-30",
+  "generated_at": "2027-01-04T03:30:00Z",
+  "bundle": {
+    "url": "torrens-9001.sqlite.xz",
+    "bytes": 2480,
+    "sha256": "d8a1288e9083f1d56aa7ea802d666143dac0b6c983b2e9c21f42577cb96d1200",
+    "uncompressed_bytes": 57344,
+    "uncompressed_sha256": "c15341424dc214a3b35965ce9e5b770563ee27eb337a89df74143adf42f9a35b"
+  }
+}
