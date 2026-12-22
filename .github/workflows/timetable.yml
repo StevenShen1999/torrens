@@ -1,0 +1,55 @@
+name: Timetable
+
+# Publishes a new timetable bundle when Adelaide Metro releases a new feed version.
+# The app reads releases/latest/download/manifest.json, so the newest release must
+# always be the one marked "latest".
+
+on:
+  schedule:
+    - cron: "17 */6 * * *" # every 6 hours, off the hour to avoid the busiest slot
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: timetable
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: pipeline
+    env:
+      MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/manifest.json
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -t .
+
+      - name: Check upstream version
+        id: check
+        run: python3 -m torrens_pipeline check --manifest "$MANIFEST_URL"
+
+      - name: Build bundle
+        id: build
+        if: steps.check.outputs.changed == 'true'
+        run: python3 -m torrens_pipeline build --out "$RUNNER_TEMP/dist" --previous-manifest "$MANIFEST_URL"
+
+      - name: Publish release
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.build.outputs.version }}
+          BUNDLE: ${{ steps.build.outputs.bundle }}
+          NOTES: "Timetable data: Adelaide Metro – Department for Infrastructure and Transport, South Australia, used under a Creative Commons Attribution licence."
+        run: gh release create "feed-$VERSION" "$RUNNER_TEMP/dist/manifest.json" "$RUNNER_TEMP/dist/$BUNDLE" --latest --title "Timetable $VERSION" --notes "$NOTES"
