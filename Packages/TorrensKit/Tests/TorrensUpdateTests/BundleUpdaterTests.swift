@@ -319,6 +319,56 @@ enum Breakage: CaseIterable, Sendable {
         #expect(try await updater.check() == .upToDate(feedVersion: 9002))
     }
 
+    @Test func aBundleTheReaderCannotOpenIsNotInstalled() async throws {
+        let box = try Sandbox()
+        defer { box.remove() }
+        let updater = box.updater()
+        let current = try await updater.install()
+        let before = box.state()
+
+        // Published with correct checksums and a manifest that says schema 1,
+        // but the file itself is in a schema this app does not read.
+        try box.publish(feedVersion: 9002, bundle: Release.bundle(schemaVersion: 2))
+        let error = await #expect(throws: TorrensError.self) { try await updater.install() }
+        #expect(error == .unsupportedSchema(found: 2), "\(String(describing: error))")
+        #expect(box.state() == before)
+
+        // The next launch still has the old timetable, and the bad release
+        // still counts as not installed.
+        let relaunched = box.updater()
+        #expect(await relaunched.installedBundle() == current)
+        #expect(try await relaunched.check() == .available(feedVersion: 9002, bytes: box.currentManifest().bundle.bytes))
+    }
+
+    @Test func aFileThatIsNotATimetableIsNotInstalled() async throws {
+        let box = try Sandbox()
+        defer { box.remove() }
+        // A SQLite header followed by noise passes every checksum.
+        try box.publish(feedVersion: 9002, bundle: BundleVerifier.sqliteHeader + Data(repeating: 7, count: 8192))
+        let updater = box.updater()
+
+        let error = await #expect(throws: TorrensError.self) { try await updater.install() }
+        #expect(Failure.corruptBundle.matches(error), "\(String(describing: error))")
+        #expect(await updater.installedBundle() == nil)
+        #expect(box.stateFiles() == [])
+    }
+
+    @Test func aBundleInstalledByAnotherAppVersionCountsAsNothingInstalled() async throws {
+        let box = try Sandbox()
+        defer { box.remove() }
+        _ = try await box.updater().install()
+        // What an app that read schema 2 would have left behind.
+        var record = try JSONDecoder().decode(BundleManifest.self, from: Data(contentsOf: box.recordURL))
+        record.schemaVersion = 2
+        try JSONEncoder().encode(record).write(to: box.recordURL)
+
+        let updater = box.updater()
+        #expect(await updater.installedBundle() == nil)
+        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: box.currentManifest().bundle.bytes))
+        #expect(try await updater.install() == box.bundleFile(9001))
+        #expect(await updater.installedBundle() == box.bundleFile(9001))
+    }
+
     @Test func aRecordThatCannotBeWrittenLeavesNoNewBundleBehind() async throws {
         let box = try Sandbox()
         defer { box.remove() }
@@ -390,7 +440,7 @@ extension Sandbox {
         let updater = updater(server, box)
         _ = try await updater.install()
 
-        let bundle = Release.incompressibleBundle(bytes: 300_000)
+        let bundle = try Release.incompressibleBundle(bytes: 300_000)
         let release = try Release.make(feedVersion: 9002, bundle: bundle)
         server.serve(release)
         #expect(try await updater.check() == .available(feedVersion: 9002, bytes: release.download.count))

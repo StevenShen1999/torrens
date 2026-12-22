@@ -95,6 +95,8 @@ public actor BundleUpdater: BundleUpdating {
         let file: URL
         do {
             file = try store.install(bundle, manifest: manifest)
+        } catch let error as TorrensError {
+            throw error
         } catch {
             throw TorrensError.download(error.localizedDescription)
         }

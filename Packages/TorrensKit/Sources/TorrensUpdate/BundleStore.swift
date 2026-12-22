@@ -28,9 +28,12 @@ struct BundleStore: Sendable {
     }
 
     /// The recorded bundle, if its file still exists. A missing or damaged
-    /// record counts as nothing installed.
+    /// record counts as nothing installed, and so does a bundle in a schema
+    /// this app cannot read (one left behind by another version of the app).
     func installed() -> Installed? {
-        guard let data = try? Data(contentsOf: recordURL), let manifest = try? JSONDecoder().decode(BundleManifest.self, from: data) else {
+        guard let data = try? Data(contentsOf: recordURL), let manifest = try? JSONDecoder().decode(BundleManifest.self, from: data),
+            manifest.schemaVersion == BundleSchema.supportedVersion
+        else {
             return nil
         }
         let file = bundleURL(feedVersion: manifest.feedVersion)
@@ -48,10 +51,14 @@ struct BundleStore: Sendable {
 
     /// Makes `bundle` the installed one and returns its file.
     ///
-    /// The bundle goes to a temporary file in the same folder, is moved to its
-    /// final name, and only then is the record replaced, atomically. If a step
+    /// The bundle goes to a temporary file in the same folder, is checked to
+    /// be a timetable in the schema this app reads, is moved to its final
+    /// name, and only then is the record replaced, atomically. If a step
     /// fails, the record still names the previous bundle and nothing new is
     /// left behind.
+    ///
+    /// - Throws: `TorrensError.corruptBundle` or `.unsupportedSchema` when the
+    ///   reader could not open the bundle; any other error is a file error.
     func install(_ bundle: Data, manifest: BundleManifest) throws -> URL {
         let files = FileManager.default
         let destination = bundleURL(feedVersion: manifest.feedVersion)
@@ -65,6 +72,11 @@ struct BundleStore: Sendable {
             let handle = try FileHandle(forWritingTo: temporary)
             try handle.synchronize()
             try handle.close()
+            // The checksums only prove this is the published file. Installing
+            // one the reader cannot open would strand the app without a
+            // timetable at the next launch.
+            let schema = try BundleProbe.schemaVersion(of: temporary)
+            guard schema == BundleSchema.supportedVersion else { throw TorrensError.unsupportedSchema(found: schema) }
             if files.fileExists(atPath: destination.path) {
                 try files.removeItem(at: destination)
             }

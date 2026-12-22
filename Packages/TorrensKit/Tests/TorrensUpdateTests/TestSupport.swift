@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SQLite3
 import Synchronization
 import TorrensCore
 import TorrensFixtures
@@ -44,10 +45,24 @@ struct Release {
     }
 
     /// A bundle that barely compresses, for downloads big enough to report
-    /// byte progress.
-    static func incompressibleBundle(bytes: Int) -> Data {
+    /// byte progress: the fixture bundle with random bytes after it.
+    static func incompressibleBundle(bytes: Int) throws -> Data {
         var generator = SystemRandomNumberGenerator()
-        return BundleVerifier.sqliteHeader + Data((0..<bytes).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+        return try Data(contentsOf: Fixtures.miniBundle) + Data((0..<bytes).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    }
+
+    /// The fixture bundle declaring another schema version in its `meta`
+    /// table, as a later pipeline would write it.
+    static func bundle(schemaVersion: Int) throws -> Data {
+        let file = FileManager.default.temporaryDirectory.appending(path: "torrens-schema-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try FileManager.default.copyItem(at: Fixtures.miniBundle, to: file)
+        var database: OpaquePointer?
+        defer { sqlite3_close_v2(database) }
+        guard sqlite3_open_v2(file.path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+            sqlite3_exec(database, "UPDATE meta SET value = '\(schemaVersion)' WHERE key = 'schema_version'", nil, nil, nil) == SQLITE_OK
+        else { throw TorrensError.corruptBundle("Could not edit the fixture bundle.") }
+        return try Data(contentsOf: file)
     }
 }
 
