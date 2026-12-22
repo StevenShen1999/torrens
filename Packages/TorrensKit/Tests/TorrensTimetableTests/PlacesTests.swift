@@ -34,6 +34,11 @@ import TorrensCore
         #expect(try await search("gen") == [401])
     }
 
+    @Test func nameThatStartsWithTheQueryRanksAboveALaterWord() async throws {
+        // "Stop 1 King St" starts with it; "City Station" only has a word that does.
+        #expect(try await search("st") == [301, 302, 303, 304, 100, 401, 501, 500])
+    }
+
     @Test func findsByOwnStopCode() async throws {
         #expect(try await search("10301") == [301])
         #expect(try await search("80401") == [401])

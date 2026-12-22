@@ -66,12 +66,17 @@ public actor SQLiteTimetable: TimetableQuerying {
                  OR EXISTS (SELECT 1 FROM stop c WHERE c.parent = p.id AND CAST(c.code AS TEXT) GLOB \(codePrefix)))
                 """
         }
-        // A code match or a name match at the start of a word ranks first.
+        // A code match or a name that starts with the query ranks first, so
+        // "Victoria Sq" finds the tram stop "Victoria Square" ahead of the bus
+        // stops "Stop G2 Victoria Sq". Then a match at the start of a later
+        // word, then a match anywhere.
         let sql = """
             SELECT id, name, descr, code, is_station, modes
             FROM (SELECT p.*, \(codeMatch) AS code_match FROM stop p WHERE p.parent IS NULL AND p.modes <> 0)
             WHERE code_match OR name GLOB \(anywhere)
-            ORDER BY (code_match OR name GLOB \(atStart) OR name GLOB \(atWordStart)) DESC, name COLLATE \(NameOrder.collationName), id
+            ORDER BY
+                CASE WHEN code_match OR name GLOB \(atStart) THEN 0 WHEN name GLOB \(atWordStart) THEN 1 ELSE 2 END,
+                name COLLATE \(NameOrder.collationName), id
             LIMIT \(rowLimit)
             """
         return try database.rows(sql, bindings.values) { Self.place($0, at: 0) }
