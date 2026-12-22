@@ -16,7 +16,7 @@ let package = Package(
         .target(name: "TorrensCore"),
         .target(name: "TorrensTimetable", dependencies: ["TorrensCore"]),
         .target(name: "TorrensUpdate", dependencies: ["TorrensCore"]),
-        .target(name: "TorrensFixtures", path: "Tests/Fixtures", resources: [.copy("Resources")]),
+        .target(name: "TorrensFixtures", path: "Tests/Fixtures", exclude: ["README.md"], resources: [.copy("Resources")]),
         .testTarget(name: "TorrensCoreTests", dependencies: ["TorrensCore", "TorrensFixtures"]),
         .testTarget(name: "TorrensTimetableTests", dependencies: ["TorrensTimetable", "TorrensFixtures"]),
         .testTarget(name: "TorrensUpdateTests", dependencies: ["TorrensUpdate", "TorrensFixtures"]),
