@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 import tempfile
 from datetime import date, datetime, timezone
@@ -32,6 +33,13 @@ def _fraction(text: str) -> float:
     return value
 
 
+def _date(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date like 2027-01-04") from None
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python3 -m torrens_pipeline", description="Build and publish Torrens timetable bundles.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -51,8 +59,14 @@ def _parser() -> argparse.ArgumentParser:
         type=_fraction,
         default=DEFAULT_MAX_TRIP_DROP,
         metavar="FRACTION",
-        help="refuse when trips fall by more than this since the previous manifest (default: %(default)s)",
+        help="refuse when trips, stops or routes fall by more than this since the previous manifest (default: %(default)s)",
     )
+    build.add_argument(
+        "--bundle-url-base",
+        metavar="URL",
+        help="write an absolute bundle.url under this address; {version} becomes the feed version (default: the bare file name)",
+    )
+    build.add_argument("--today", type=_date, metavar="YYYY-MM-DD", help="validate as if this were today in Adelaide (for trying a fixture)")
     return parser
 
 
@@ -101,11 +115,24 @@ def _build(args: argparse.Namespace, today: date | None, now: datetime | None) -
         previous = fetch.load_manifest(args.previous_manifest) if args.previous_manifest else None
         if args.previous_manifest and previous is None:
             print(f"no previous manifest at {args.previous_manifest}: skipping the trip count comparison")
-        validate(stats, today=today or adelaide_today(now), previous_manifest=previous, max_trip_drop=args.max_trip_drop)
+        published = previous.get("feed_version") if previous else None
+        if isinstance(published, int) and published >= stats.feed_version:
+            # version.txt can run ahead of the zip, and upstream can roll back.
+            # The app only ever moves to a higher version, so there is nothing to publish.
+            print(f"feed {stats.feed_version} is not newer than the published {published}: nothing to publish")
+            _github_output(publish="false", version=stats.feed_version)
+            return 0
+        validate(
+            stats,
+            today=args.today or today or adelaide_today(now),
+            previous_manifest=previous,
+            max_trip_drop=args.max_trip_drop,
+            bundle_path=bundle_path,
+        )
 
         bundle = bundle_path.read_bytes()
         compressed = compress(bundle)
-        manifest = build_manifest(stats, bundle, compressed, now)
+        manifest = build_manifest(stats, bundle, compressed, now, args.bundle_url_base)
 
     # Bundle first, manifest last: a manifest never names a file that is not there.
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -119,7 +146,7 @@ def _build(args: argparse.Namespace, today: date | None, now: datetime | None) -
         raise
     print(f"wrote {bundle_out} ({len(compressed)} bytes)")
     print(f"wrote {manifest_out}")
-    _github_output(version=stats.feed_version, bundle=bundle_out.name)
+    _github_output(publish="true", version=stats.feed_version, bundle=bundle_out.name)
     return 0
 
 
@@ -137,6 +164,11 @@ def main(argv: list[str] | None = None, *, today: date | None = None, now: datet
         return EXIT_REFUSED
     except fetch.FetchError as error:
         print(f"error: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    except (ValueError, KeyError, IndexError, StopIteration, OSError, sqlite3.Error) as error:
+        # The feed is valid as a zip but not as the GTFS the compiler expects.
+        detail = f"missing column {error}" if isinstance(error, KeyError) else str(error) or type(error).__name__
+        print(f"error: could not compile the feed: {detail}", file=sys.stderr)
         return EXIT_ERROR
 
 

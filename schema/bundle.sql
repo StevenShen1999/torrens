@@ -28,6 +28,8 @@ CREATE TABLE meta (
 --   modes      Bit set of the route types serving this stop (a station carries
 --              the union of its children): 1 tram, 2 train, 4 bus, 8 ferry,
 --              16 coach (route_type 7xx except 712), 32 school bus (712).
+--              Other extended types map to the nearest of these: see mode_bit
+--              in pipeline/torrens_pipeline/compile.py.
 --              0 means no trip calls here.
 -- A "place" in the app is a stop with parent IS NULL (a station or a lone stop).
 CREATE TABLE stop (

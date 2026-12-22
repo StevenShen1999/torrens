@@ -39,16 +39,19 @@ class CompileStats:
 
 
 def mode_bit(route_type: int) -> int:
-    """Map a GTFS route_type (including extended 7xx types) to a stop.modes bit."""
-    if route_type == 0:
+    """Map a GTFS route_type, basic or extended, to a stop.modes bit.
+
+    Keep in step with Mode(routeType:) in TorrensCore/Models.swift.
+    """
+    if route_type in (0, 5) or 900 <= route_type < 1000:
         return MODE_TRAM
-    if route_type == 2:
+    if route_type in (1, 2, 12) or 100 <= route_type < 200 or 400 <= route_type < 700:
         return MODE_TRAIN
-    if route_type == 4:
+    if route_type == 4 or 1000 <= route_type < 1100 or route_type == 1200:
         return MODE_FERRY
     if route_type == 712:
         return MODE_SCHOOL_BUS
-    if 700 <= route_type < 800:
+    if 200 <= route_type < 300 or 700 <= route_type < 800:
         return MODE_COACH
     return MODE_BUS
 
@@ -121,7 +124,7 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
                 route_type,
                 (row.get("route_color") or "").upper() or None,
                 (row.get("route_text_color") or "").upper() or None,
-                int(row["agency_id"]),
+                int(row.get("agency_id") or 0),  # optional when the feed has one agency
             ),
         )
 
@@ -152,6 +155,8 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         i_stop, i_seq = col["stop_id"], col["stop_sequence"]
         i_pickup, i_drop = col.get("pickup_type"), col.get("drop_off_type")
         for line_number, row in enumerate(reader, start=2):
+            if not row:
+                continue  # a blank line, usually the last one
             if not row[i_arr] or not row[i_dep]:
                 raise ValueError(f"stop_times.txt line {line_number}: missing arrival or departure time")
             pickup = int(row[i_pickup] or 0) if i_pickup is not None else 0
@@ -169,6 +174,8 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         stop_times = sorted(per_trip.get(row["trip_id"], ()))
         if not stop_times:
             continue  # a trip with no stop_times cannot be shown
+        if any(a[0] == b[0] for a, b in zip(stop_times, stop_times[1:])):
+            raise ValueError(f"trip {row['trip_id']} repeats a stop_sequence, so the order of its stops is unknown")
         start = stop_times[0][3]
         pattern_key = tuple((stop_id, flags) for _, stop_id, _, _, flags in stop_times)
         pattern_id = patterns.setdefault(pattern_key, len(patterns) + 1)

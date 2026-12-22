@@ -73,27 +73,37 @@ python3 -m torrens_pipeline build --out dist \
 | `--gtfs-dir DIR` | Compile this unzipped GTFS folder. |
 | `--zip FILE` | Compile this GTFS zip. With neither flag, `build` downloads the latest zip. |
 | `--previous-manifest URL_OR_PATH` | The last published manifest, for the trip count comparison. |
-| `--max-trip-drop FRACTION` | Largest allowed fall in trips since the previous manifest. Default `0.3`. |
+| `--max-trip-drop FRACTION` | Largest allowed fall in trips, stops or routes since the previous manifest. Default `0.3`. |
+| `--bundle-url-base URL` | Write `bundle.url` as this address plus the file name; `{version}` becomes the feed version. Without it, `bundle.url` is the bare file name. |
+| `--today YYYY-MM-DD` | Validate as if this were today in Adelaide. For trying the mini feed, which only covers early 2027. |
 
 `build` writes nothing into `--out` until validation passes. It writes the
 bundle first and the manifest last. It leaves other files in `--out` alone.
 
-When `$GITHUB_OUTPUT` is set, `build` appends `version=<feed_version>` and
-`bundle=<file name>`.
+When the feed version is not higher than the one in `--previous-manifest`,
+`build` writes nothing and exits 0: `version.txt` can run ahead of the zip, and
+the app never moves to a lower version.
+
+When `$GITHUB_OUTPUT` is set, `build` appends `publish=true`,
+`version=<feed_version>` and `bundle=<file name>`, or `publish=false` and the
+version when there was nothing new.
 
 ### Validation
 
 `build` refuses to publish, with exit code 3, when:
 
 - the bundle has no trips, or no stops;
-- the feed's end date is before today's date in Adelaide;
-- trips fell by more than `--max-trip-drop` since `--previous-manifest`.
+- the feed's end date is before today's date in Adelaide, or its start date is after;
+- no trip has a service that ever runs;
+- a stop call names a stop, or a trip names a route, that is not in the bundle;
+- no trip runs in the 7 days from today;
+- trips, stops or routes fell by more than `--max-trip-drop` since `--previous-manifest`.
 
-The trip comparison needs `stats.trips` in the previous manifest. `build` skips
-it when the previous manifest does not exist or has no `stats`.
+The comparison needs `stats` in the previous manifest. `build` skips it when the
+previous manifest does not exist or has no `stats`.
 
-If a real timetable change removes more than 30% of trips, rerun by hand with a
-higher `--max-trip-drop`.
+If a real timetable change removes more than 30% of trips, run the workflow by
+hand (Actions, Timetable, Run workflow) with a higher `max_trip_drop`.
 
 ### The zip is untrusted
 
@@ -114,7 +124,7 @@ name and ignores every other member.
 | Code | Meaning |
 |---|---|
 | 0 | Done. For `check`, this covers both changed and unchanged. |
-| 1 | Could not fetch or read the feed, the zip or a manifest. |
+| 1 | Could not fetch or read the feed, the zip or a manifest, or could not compile the feed. |
 | 2 | Wrong command line arguments. |
 | 3 | Validation refused to publish. |
 
@@ -179,5 +189,10 @@ The app reads `https://github.com/OWNER/REPO/releases/latest/download/manifest.j
 - The repository must be public. On a private one that URL returns 404, and
   every run would see "changed".
 - GitHub pauses scheduled workflows after 60 days without repository activity.
+- Create any other release in the repository with `--latest=false`. If another
+  release becomes "latest", the manifest URL returns 404 for every user.
+- The manifest names the bundle by its own release address
+  (`…/releases/download/feed-<version>/…`), so a download that began before a
+  newer release still finishes.
 - A refused or failed build publishes nothing. The previous release stays latest.
 - The workflow has not run yet: the GitHub repository does not exist.

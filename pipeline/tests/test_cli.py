@@ -134,7 +134,7 @@ class BuildTests(CliTestCase):
     def test_build_reports_the_version_to_the_workflow(self):
         os.environ["GITHUB_OUTPUT"] = str(self.tmp / "github_output")
         self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out)
-        self.assertEqual((self.tmp / "github_output").read_text(), "version=9001\nbundle=torrens-9001.sqlite.xz\n")
+        self.assertEqual((self.tmp / "github_output").read_text(), "publish=true\nversion=9001\nbundle=torrens-9001.sqlite.xz\n")
 
     def test_zip_with_a_path_traversal_member_is_rejected(self):
         zip_path = zip_feed(self.tmp / "feed.zip", extra=[("../evil.txt", "x")])
@@ -166,19 +166,47 @@ class BuildTests(CliTestCase):
         self.assert_no_output()
 
     def test_runs_as_a_module(self):
-        # The real entry point, with the real clock: the mini feed is valid until 2027-04-30.
-        result = subprocess.run(
-            [sys.executable, "-m", "torrens_pipeline", "build", "--gtfs-dir", "fixtures/gtfs-mini", "--out", str(self.out), "--max-trip-drop", "0.3"],
-            cwd=PIPELINE,
-            capture_output=True,
-            text=True,
-        )
-        if adelaide_today() <= date(2027, 4, 30):
-            self.assertEqual((result.returncode, result.stderr), (0, ""))
-            self.assertEqual(self.out_names(), OUTPUT_NAMES)
-        else:
-            self.assertEqual(result.returncode, EXIT_REFUSED)
-            self.assert_no_output()
+        # The real entry point. --today stands in for the clock: the mini feed only covers early 2027.
+        command = [sys.executable, "-m", "torrens_pipeline", "build", "--gtfs-dir", "fixtures/gtfs-mini", "--out", str(self.out)]
+        result = subprocess.run([*command, "--max-trip-drop", "0.3", "--today", "2027-01-04"], cwd=PIPELINE, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.out_names(), OUTPUT_NAMES)
+
+    def test_today_must_be_a_date(self):
+        code, _, stderr = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out, "--today", "tomorrow")
+        self.assertEqual(code, 2)
+        self.assertIn("is not a date like 2027-01-04", stderr)
+        self.assert_no_output()
+
+    def test_bundle_url_base_makes_the_bundle_address_absolute(self):
+        base = "https://example.test/releases/download/feed-{version}/"
+        code, _, _ = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out, "--bundle-url-base", base)
+        self.assertEqual(code, 0)
+        manifest = json.loads((self.out / "manifest.json").read_text())
+        self.assertEqual(manifest["bundle"]["url"], "https://example.test/releases/download/feed-9001/torrens-9001.sqlite.xz")
+
+    def test_a_version_that_is_already_published_is_not_published_again(self):
+        os.environ["GITHUB_OUTPUT"] = str(self.tmp / "github_output")
+        for published in (9001, 9002):  # the same version, and an upstream rollback
+            with self.subTest(published=published):
+                previous = self.tmp / f"previous-{published}.json"
+                previous.write_text(json.dumps({"feed_version": published, "stats": {"trips": 15}}))
+                code, stdout, _ = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out, "--previous-manifest", previous)
+                self.assertEqual(code, 0)
+                self.assertIn(f"feed 9001 is not newer than the published {published}: nothing to publish", stdout)
+                self.assert_no_output()
+        self.assertEqual((self.tmp / "github_output").read_text(), "publish=false\nversion=9001\n" * 2)
+
+    def test_a_feed_the_compiler_cannot_read_is_a_one_line_error(self):
+        feed = self.tmp / "feed"
+        shutil.copytree(FIXTURE, feed)
+        lines = (feed / "stop_times.txt").read_text().splitlines(keepends=True)
+        (feed / "stop_times.txt").write_text("".join(lines + [lines[1]]))  # the first call of a trip, twice
+        code, _, stderr = self.run_cli("build", "--gtfs-dir", feed, "--out", self.out)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertRegex(stderr, r"^error: could not compile the feed: trip \d+ repeats a stop_sequence")
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assert_no_output()
 
 
 class ValidationRefusalTests(CliTestCase):
@@ -211,6 +239,29 @@ class ValidationRefusalTests(CliTestCase):
     def test_refuses_an_expired_feed(self):
         self.today = date(2027, 5, 1)
         self.assert_refused("the feed ended on 2027-04-30, before today in Adelaide (2027-05-01)", "--gtfs-dir", FIXTURE)
+
+    def test_refuses_a_feed_that_has_not_started(self):
+        self.today = date(2027, 1, 3)
+        self.assert_refused("the feed starts on 2027-01-04, after today in Adelaide (2027-01-03)", "--gtfs-dir", FIXTURE)
+
+    def test_refuses_a_bundle_whose_services_never_run(self):
+        feed = self.feed_with("calendar.txt", 1)
+        (feed / "calendar_dates.txt").write_text((feed / "calendar_dates.txt").read_text().splitlines(keepends=True)[0])
+        self.assert_refused("no trip has a service that ever runs", "--gtfs-dir", feed)
+
+    def test_refuses_a_bundle_whose_stops_are_missing(self):
+        self.assert_refused("stop calls refer to a stop that is not in the bundle", "--gtfs-dir", self.feed_with("stops.txt", 2))
+
+    def test_refuses_a_bundle_with_nothing_running_this_week(self):
+        # Service 4 runs only on 2027-01-26; cut every other calendar away.
+        feed = self.feed_with("calendar.txt", 1)
+        self.today = date(2027, 2, 1)
+        self.assert_refused("no trip runs in the 7 days from 2027-02-01", "--gtfs-dir", feed)
+
+    def test_refuses_a_large_drop_in_stops_or_routes(self):
+        previous = self.previous_manifest(trips=15, stops=30, routes=10)
+        self.assert_refused("stops dropped by 53.3% since the previous release (30 to 14)", "--gtfs-dir", FIXTURE, "--previous-manifest", previous)
+        self.assert_refused("routes dropped by 60.0% since the previous release (10 to 4)", "--gtfs-dir", FIXTURE, "--previous-manifest", previous)
 
     def test_today_defaults_to_the_date_in_adelaide(self):
         self.today = None

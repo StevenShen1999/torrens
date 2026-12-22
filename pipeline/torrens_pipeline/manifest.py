@@ -27,11 +27,24 @@ def compress(data: bytes) -> bytes:
     return lzma.compress(data, format=lzma.FORMAT_XZ)
 
 
-def build_manifest(stats: CompileStats, bundle: bytes, compressed: bytes, generated_at: datetime) -> dict:
+def bundle_url(feed_version: int, url_base: str | None = None) -> str:
+    """Where the app downloads the bundle from.
+
+    Without url_base it is the bare file name, which the app resolves against
+    the manifest's own URL. With one, it is url_base + "/" + file name, and
+    "{version}" in url_base becomes the feed version: a release's own address
+    keeps working after a newer release takes over "latest".
+    """
+    name = bundle_file_name(feed_version)
+    if not url_base:
+        return name
+    return url_base.replace("{version}", str(feed_version)).rstrip("/") + "/" + name
+
+
+def build_manifest(stats: CompileStats, bundle: bytes, compressed: bytes, generated_at: datetime, url_base: str | None = None) -> dict:
     """The manifest for a bundle and its compressed form.
 
-    generated_at must be timezone-aware. bundle.url is the bare file name: the
-    app resolves it against the manifest's own URL.
+    generated_at must be timezone-aware. See bundle_url for url_base.
     """
     return {
         "schema_version": stats.schema_version,
@@ -40,7 +53,7 @@ def build_manifest(stats: CompileStats, bundle: bytes, compressed: bytes, genera
         "valid_to": iso_date(stats.feed_end),
         "generated_at": generated_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "bundle": {
-            "url": bundle_file_name(stats.feed_version),
+            "url": bundle_url(stats.feed_version, url_base),
             "bytes": len(compressed),
             "sha256": hashlib.sha256(compressed).hexdigest(),
             "uncompressed_bytes": len(bundle),

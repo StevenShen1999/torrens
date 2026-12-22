@@ -43,6 +43,24 @@ class ValidateTests(unittest.TestCase):
             ["the feed ended on 2027-04-30, before today in Adelaide (2027-05-01)"],
         )
 
+    def test_refuses_a_feed_that_has_not_started(self):
+        self.assertEqual(problems(today=date(2027, 1, 4)), [])  # the first day counts
+        self.assertEqual(
+            problems(today=date(2027, 1, 3)),
+            ["the feed starts on 2027-01-04, after today in Adelaide (2027-01-03)"],
+        )
+
+    def test_refuses_a_large_drop_in_stops_or_routes(self):
+        # 14 of 20 stops is exactly 30%, which is allowed; 4 of 5 routes is 20%.
+        self.assertEqual(problems(previous={"stats": {"trips": 1000, "stops": 20, "routes": 5}}), [])
+        self.assertEqual(
+            problems(previous={"stats": {"stops": 21, "routes": 8}}),
+            [
+                "stops dropped by 33.3% since the previous release (21 to 14); the limit is 30.0%",
+                "routes dropped by 50.0% since the previous release (8 to 4); the limit is 30.0%",
+            ],
+        )
+
     def test_refuses_a_large_trip_drop(self):
         previous = {"stats": {"trips": 1000}}
         self.assertEqual(problems(previous=previous, trips=700), [])  # exactly 30% is allowed

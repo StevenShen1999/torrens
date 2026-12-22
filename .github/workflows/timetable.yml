@@ -1,13 +1,18 @@
 name: Timetable
 
 # Publishes a new timetable bundle when Adelaide Metro releases a new feed version.
-# The app reads releases/latest/download/manifest.json, so the newest release must
-# always be the one marked "latest".
+# The app reads releases/latest/download/manifest.json, so the newest timetable
+# release must always be the one marked "latest". Create any other release in this
+# repository with `--latest=false`.
 
 on:
   schedule:
     - cron: "17 */6 * * *" # every 6 hours, off the hour to avoid the busiest slot
   workflow_dispatch:
+    inputs:
+      max_trip_drop:
+        description: Largest allowed fall in trips, stops or routes since the last release (0 to 1)
+        default: "0.3"
 
 permissions:
   contents: write
@@ -25,8 +30,14 @@ jobs:
         working-directory: pipeline
     env:
       MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/manifest.json
+      # Each release's own address: it keeps working after a newer one becomes "latest".
+      BUNDLE_URL_BASE: https://github.com/${{ github.repository }}/releases/download/feed-{version}
+      MAX_TRIP_DROP: ${{ inputs.max_trip_drop || '0.3' }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The feed is untrusted input; keep the write token out of the checkout.
+          persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:
@@ -42,14 +53,21 @@ jobs:
       - name: Build bundle
         id: build
         if: steps.check.outputs.changed == 'true'
-        run: python3 -m torrens_pipeline build --out "$RUNNER_TEMP/dist" --previous-manifest "$MANIFEST_URL"
+        run: >-
+          python3 -m torrens_pipeline build --out "$RUNNER_TEMP/dist" --previous-manifest "$MANIFEST_URL"
+          --bundle-url-base "$BUNDLE_URL_BASE" --max-trip-drop "$MAX_TRIP_DROP"
 
       - name: Publish release
-        if: steps.check.outputs.changed == 'true'
+        if: steps.build.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.build.outputs.version }}
           BUNDLE: ${{ steps.build.outputs.bundle }}
           NOTES: "Timetable data: Adelaide Metro – Department for Infrastructure and Transport, South Australia, used under a Creative Commons Attribution licence."
-        run: gh release create "feed-$VERSION" "$RUNNER_TEMP/dist/manifest.json" "$RUNNER_TEMP/dist/$BUNDLE" --latest --title "Timetable $VERSION" --notes "$NOTES"
+        run: |
+          if gh release view "feed-$VERSION" >/dev/null 2>&1; then
+            echo "feed-$VERSION is already published"
+            exit 0
+          fi
+          gh release create "feed-$VERSION" "$RUNNER_TEMP/dist/manifest.json" "$RUNNER_TEMP/dist/$BUNDLE" --latest --title "Timetable $VERSION" --notes "$NOTES"

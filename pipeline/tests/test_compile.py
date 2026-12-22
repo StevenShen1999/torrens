@@ -1,3 +1,4 @@
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -124,6 +125,38 @@ class HelperTests(unittest.TestCase):
 
     def test_mode_bit(self):
         self.assertEqual([mode_bit(t) for t in (0, 2, 3, 4, 701, 712)], [1, 2, 4, 8, 16, 32])
+
+    def test_mode_bit_for_other_route_types(self):
+        # Subway, cable tram, trolleybus, monorail, then extended types.
+        self.assertEqual([mode_bit(t) for t in (1, 5, 11, 12)], [2, 1, 4, 2])
+        self.assertEqual([mode_bit(t) for t in (109, 204, 401, 700, 715, 900, 1000, 1200)], [2, 16, 2, 16, 16, 1, 8, 8])
+
+
+class LenientInputTests(unittest.TestCase):
+    def compiled(self, edit):
+        """The bytes of a bundle compiled from the mini feed after edit(feed folder)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            feed = Path(tmp) / "feed"
+            shutil.copytree(FIXTURE, feed)
+            edit(feed)
+            out = Path(tmp) / "out.sqlite"
+            compile_bundle(feed, out)
+            return out.read_bytes()
+
+    def test_blank_lines_in_stop_times_are_skipped(self):
+        def add_blank_lines(feed):
+            with open(feed / "stop_times.txt", "a", newline="") as handle:
+                handle.write("\r\n\r\n")
+
+        self.assertEqual(self.compiled(add_blank_lines), self.compiled(lambda feed: None))
+
+    def test_a_repeated_stop_sequence_is_refused(self):
+        def repeat_a_call(feed):
+            lines = (feed / "stop_times.txt").read_text().splitlines(keepends=True)
+            (feed / "stop_times.txt").write_text("".join(lines + [lines[1]]))
+
+        with self.assertRaisesRegex(ValueError, "repeats a stop_sequence"):
+            self.compiled(repeat_a_call)
 
 
 if __name__ == "__main__":
