@@ -7,12 +7,25 @@ import TorrensUpdate
 @main
 struct TorrensApp: App {
     @State private var services = AppServices.live()
+    private let now = TorrensApp.clock()
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            RootView(now: now)
                 .environment(services)
         }
+    }
+
+    /// The wall clock. With `TORRENS_NOW` set (ISO 8601, for example
+    /// `2027-01-03T20:45:00Z`) the clock is shifted so that the app launches
+    /// at that moment and ticks on from there. UI tests use it, because the
+    /// fixture timetable covers fixed dates.
+    static func clock() -> @Sendable () -> Date {
+        guard let text = ProcessInfo.processInfo.environment["TORRENS_NOW"],
+            let start = try? Date(text, strategy: .iso8601)
+        else { return { Date() } }
+        let shift = start.timeIntervalSinceNow
+        return { Date().addingTimeInterval(shift) }
     }
 }
 
@@ -25,6 +38,7 @@ extension AppServices {
     /// - `TORRENS_BUNDLE_PATH`: opens this bundle file directly at launch.
     /// - `TORRENS_PREVIEW=1`: uses the in-memory preview services instead, so
     ///   the UI can be run without a timetable bundle.
+    /// - `TORRENS_NOW`: see `TorrensApp.clock()`.
     static func live() -> AppServices {
         let environment = ProcessInfo.processInfo.environment
         if environment["TORRENS_PREVIEW"] == "1" { return .preview() }

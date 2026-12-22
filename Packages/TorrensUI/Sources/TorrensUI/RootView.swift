@@ -6,8 +6,13 @@ import TorrensCore
 public struct RootView: View {
     @Environment(AppServices.self) private var services
     @State private var isBootstrapped = false
+    private let now: @Sendable () -> Date
 
-    public init() {}
+    /// - Parameter now: The clock every screen reads. The app passes a
+    ///   shifted one in UI tests, where the fixture timetable's dates are fixed.
+    public init(now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
+    }
 
     public var body: some View {
         Group {
@@ -17,7 +22,7 @@ public struct RootView: View {
                 Color(.systemBackground)
                     .ignoresSafeArea()
             } else if let timetable = services.timetable {
-                HomeView(services: services, timetable: timetable)
+                HomeView(services: services, timetable: timetable, now: now)
             } else {
                 FirstRunView(services: services)
             }
@@ -41,9 +46,10 @@ enum Destination: Hashable {
 struct HomeView: View {
     @State private var session: TimetableSession
     private let store: SavedTripStore
-    private let now: @Sendable () -> Date = { Date() }
+    private let now: @Sendable () -> Date
 
-    init(services: AppServices, timetable: any TimetableQuerying) {
+    init(services: AppServices, timetable: any TimetableQuerying, now: @escaping @Sendable () -> Date) {
+        self.now = now
         store = services.savedTrips
         let session = TimetableSession(timetable: timetable, updater: services.updater) { url in
             try services.openTimetable(at: url)

@@ -7,17 +7,20 @@ struct BoardView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let session: TimetableSession
+    private let now: @Sendable () -> Date
 
     init(trip: SavedTrip, session: TimetableSession, store: SavedTripStore, now: @escaping @Sendable () -> Date) {
         self.session = session
+        self.now = now
         _model = State(initialValue: BoardModel(trip: trip, timetable: session.timetable, store: store, now: now))
     }
 
     var body: some View {
         // Countdowns are whole minutes, but a departure can fall on any
-        // second, so the board looks at the clock every second.
+        // second, so the board looks at the clock every second. The timeline
+        // only sets the pace: the time comes from the same clock as the query.
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            list(now: context.date)
+            list(now: now())
                 .onChange(of: context.date) {
                     Task { await model.refreshIfFirstDeparted() }
                 }

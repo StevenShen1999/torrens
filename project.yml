@@ -49,10 +49,31 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: app.torrens.Torrens
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
+  TorrensUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+      # The mini timetable the smoke test opens.
+      - path: Packages/TorrensKit/Tests/Fixtures/Resources/mini.sqlite
+        buildPhase: resources
+    dependencies:
+      - target: Torrens
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.torrens.TorrensUITests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Torrens
+        CODE_SIGN_STYLE: Automatic
 schemes:
   Torrens:
     build:
       targets:
         Torrens: all
+        TorrensUITests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - TorrensUITests

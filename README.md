@@ -32,6 +32,7 @@ The bundle format is the contract between the two: `schema/bundle.sql`.
 | `…/Tests/Fixtures/` | The mini bundle, its `.xz` and manifest (see its README) |
 | `Packages/TorrensUI/` | SwiftUI screens and view models (iOS only) |
 | `App/` | The app target: wires the real services together |
+| `UITests/` | One UI smoke test of the whole app on the mini bundle |
 | `project.yml` | XcodeGen spec; `Torrens.xcodeproj` is generated, not committed |
 
 ## Commands
@@ -55,6 +56,9 @@ swift format lint --strict --recursive App Packages
 # Generate the Xcode project and build the app
 xcodegen generate
 xcodebuild -project Torrens.xcodeproj -scheme Torrens -destination 'generic/platform=iOS Simulator' build CODE_SIGNING_ALLOWED=NO
+
+# UI smoke test of the whole app (needs a simulator and the generated project)
+xcodebuild test -project Torrens.xcodeproj -scheme Torrens -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.5'
 ```
 
 ## Conventions
@@ -74,3 +78,6 @@ For tests and local runs of the app:
 - `TORRENS_MANIFEST_URL`: overrides the manifest URL; `file://` works.
 - `TORRENS_BUNDLE_PATH`: opens this bundle file directly at launch.
 - `TORRENS_PREVIEW=1`: runs on in-memory preview data, no bundle needed.
+- `TORRENS_NOW`: an ISO 8601 time such as `2027-01-03T20:45:00Z`. The app's
+  clock starts there at launch and ticks on. For tests on the mini bundle,
+  whose dates are fixed.
