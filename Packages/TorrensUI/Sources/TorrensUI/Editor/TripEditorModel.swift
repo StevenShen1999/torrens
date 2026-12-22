@@ -34,6 +34,7 @@ final class TripEditorModel {
 
     private let timetable: any TimetableQuerying
     private let store: SavedTripStore
+    private var isSaving = false
     private let now: @Sendable () -> Date
     private let debounce: Duration
     private var routesLoaded = false
@@ -202,11 +203,14 @@ final class TripEditorModel {
 
     /// Adds the trip to the saved trips. Returns `false` if it was not saved.
     func save() async -> Bool {
-        guard canSave, let origin, let destination else { return false }
+        // A second tap while the first is still writing must not add the trip twice.
+        guard canSave, !isSaving, let origin, let destination else { return false }
+        isSaving = true
         do {
             try await store.add(SavedTrip(origin: origin, destination: destination, routeFilter: routeFilter, createdAt: now()))
             return true
         } catch {
+            isSaving = false
             errorMessage = error.localizedDescription
             return false
         }

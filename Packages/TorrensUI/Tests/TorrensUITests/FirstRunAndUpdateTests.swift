@@ -121,6 +121,18 @@ private final class Opened {
         #expect(session.update == .idle)
     }
 
+    @Test func aCancelledQuietCheckRunsAgainNextTime() async {
+        let session = session(PreviewUpdater(status: .available(feedVersion: 9002, bytes: 1)))
+        // Opening a trip cancels the trips list's task while the check runs.
+        let cancelled = Task { await session.checkQuietly() }
+        cancelled.cancel()
+        await cancelled.value
+        #expect(session.update == .idle)
+
+        await session.checkQuietly()
+        #expect(session.update == .available(feedVersion: 9002, bytes: 1))
+    }
+
     @Test func quietCheckRunsOnce() async {
         let updater = PreviewUpdater()
         let session = session(updater)

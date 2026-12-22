@@ -67,6 +67,20 @@ import TorrensCore
         #expect(model.phase == .loaded)
         #expect(model.departures.isEmpty)
         #expect(!model.canShowMore)
+        // The board can say why: none of the saved routes runs here any more.
+        #expect(model.savedRoutesAreGone)
+    }
+
+    @Test func savedRoutesThatStillRunAreNotReportedGone() async throws {
+        var trip = trainTrip
+        trip.routeFilter = [PreviewTimetable.trainRoute.id, "GLNELG"]
+        let filtered = try await model(trip)
+        await filtered.load()
+        #expect(!filtered.savedRoutesAreGone)
+
+        let unfiltered = try await model(trainTrip)
+        await unfiltered.load()
+        #expect(!unfiltered.savedRoutesAreGone)
     }
 
     @Test func filterKeepsOnlyTheChosenRoutes() async throws {

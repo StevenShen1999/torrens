@@ -20,6 +20,9 @@ final class BoardModel {
     private(set) var phase: Phase = .loading
     /// "All routes" or "Routes B1, B1X".
     private(set) var routeSummary: String
+    /// `true` when the trip is limited to routes and none of them runs between
+    /// its stops in this timetable, for example after a route was renumbered.
+    private(set) var savedRoutesAreGone = false
     /// Set when reversing the trip could not be saved.
     var errorMessage: String?
 
@@ -64,10 +67,11 @@ final class BoardModel {
 
     /// Short names for the filtered routes, which are saved by id only.
     private func loadRouteNames(for trip: SavedTrip) async {
-        guard trip.routeFilter != nil, !routeNamesLoaded else { return }
+        guard let filter = trip.routeFilter, !routeNamesLoaded else { return }
         guard let routes = try? await timetable.routes(from: trip.origin, to: trip.destination), trip == self.trip else { return }
         routeNamesLoaded = true
-        routeSummary = TripText.routeSummary(filter: trip.routeFilter, routes: routes)
+        routeSummary = TripText.routeSummary(filter: filter, routes: routes)
+        savedRoutesAreGone = filter.isDisjoint(with: routes.map(\.id))
     }
 
     /// Call on every clock tick. Once the first departure has gone, drops
@@ -100,6 +104,7 @@ final class BoardModel {
         trip = reversed
         routeSummary = TripText.routeSummary(filter: reversed.routeFilter, routes: [])
         routeNamesLoaded = false
+        savedRoutesAreGone = false
         departures = []
         phase = .loading
         limit = Self.pageSize
@@ -111,6 +116,7 @@ final class BoardModel {
     func use(timetable: any TimetableQuerying) async {
         self.timetable = timetable
         routeNamesLoaded = false
+        savedRoutesAreGone = false
         await load()
     }
 }

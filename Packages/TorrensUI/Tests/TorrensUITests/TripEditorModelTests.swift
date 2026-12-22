@@ -163,6 +163,23 @@ import TorrensCore
         #expect(saved.first?.createdAt == clock.now)
     }
 
+    @Test func twoQuickSavesAddTheTripOnce() async throws {
+        let store = try await temporaryStore()
+        let model = model(store: store)
+        await model.chooseOrigin(PreviewTimetable.city)
+        await model.chooseDestination(PreviewTimetable.hilltop)
+
+        async let first = model.save()
+        async let second = model.save()
+        let results = await [first, second]
+
+        #expect(results.filter { $0 }.count == 1)
+        #expect(await store.all().count == 1)
+        // The sheet is closing; a later tap does nothing either.
+        #expect(await model.save() == false)
+        #expect(await store.all().count == 1)
+    }
+
     @Test func withSeveralRoutesTheFilterDefaultsToAll() async throws {
         let store = try await temporaryStore()
         let model = model(FakeTimetable(routeList: severalRoutes), store: store)

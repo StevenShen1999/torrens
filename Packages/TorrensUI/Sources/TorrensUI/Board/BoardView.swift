@@ -81,9 +81,12 @@ struct BoardView: View {
                 if model.departures.isEmpty {
                     Section {
                         ContentUnavailableView {
-                            Label("No more direct services", systemImage: Symbol.noServices.rawValue)
+                            Label(model.savedRoutesAreGone ? "Saved routes not found" : "No more direct services", systemImage: Symbol.noServices.rawValue)
                         } description: {
-                            Text("The timetable has nothing further for this trip.")
+                            Text(
+                                model.savedRoutesAreGone
+                                    ? "The routes saved with this trip no longer run between these stops. Save the trip again to choose from the current routes."
+                                    : "The timetable has nothing further for this trip.")
                         }
                         .listRowBackground(Color.clear)
                         .accessibilityIdentifier("board.empty")

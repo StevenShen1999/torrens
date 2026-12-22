@@ -52,8 +52,12 @@ final class TimetableSession {
     /// only an available update, and says nothing when the check fails.
     func checkQuietly() async {
         guard !hasCheckedQuietly, update == .idle else { return }
+        let status = try? await updater.check()
+        // Opening a trip cancels the list's task mid-check. That check did not
+        // happen: leave it for the next time the list appears.
+        guard !Task.isCancelled else { return }
         hasCheckedQuietly = true
-        guard let status = try? await updater.check(), update == .idle else { return }
+        guard let status, update == .idle else { return }
         if case .available(let feedVersion, let bytes) = status {
             update = .available(feedVersion: feedVersion, bytes: bytes)
         }
