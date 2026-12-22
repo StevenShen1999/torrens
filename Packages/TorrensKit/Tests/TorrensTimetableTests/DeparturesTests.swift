@@ -23,6 +23,14 @@ import TorrensCore
         #expect(found.map(\.id) == ["20270104-1002", "20270104-1003", "20270104-1004", "20270105-1001"])
     }
 
+    @Test func aServiceThatLeftAMomentAgoIsNotListed() async throws {
+        let onTheDot = try await timetable.departures(from: Mini.city, to: Mini.hilltop, routes: nil, after: adelaide(20270104, 7, 30), limit: 1)
+        #expect(onTheDot.map(\.tripID) == [1002])
+        let justAfter = try await timetable.departures(
+            from: Mini.city, to: Mini.hilltop, routes: nil, after: adelaide(20270104, 7, 30).addingTimeInterval(0.5), limit: 1)
+        #expect(justAfter.map(\.tripID) == [1003])
+    }
+
     @Test func departureCarriesRouteHeadsignAndStops() async throws {
         let found = try await timetable.departures(from: Mini.city, to: Mini.hilltop, routes: nil, after: adelaide(20270104, 7, 15), limit: 1)
 

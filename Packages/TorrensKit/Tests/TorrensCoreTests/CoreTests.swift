@@ -60,6 +60,10 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
         #expect(Mode(routeType: 701) == .coach)
         #expect(Mode(routeType: 712) == .schoolBus)
         #expect(Mode(routeType: 715) == .coach)
+        // Other basic and extended types land on the nearest mode, as in the
+        // pipeline's mode_bit.
+        #expect([1, 5, 11, 12].map(Mode.init(routeType:)) == [.train, .tram, .bus, .train])
+        #expect([109, 204, 401, 900, 1000, 1200].map(Mode.init(routeType:)) == [.train, .coach, .train, .tram, .ferry, .ferry])
         #expect(Mode.coach.set == ModeSet(rawValue: 16))
     }
 

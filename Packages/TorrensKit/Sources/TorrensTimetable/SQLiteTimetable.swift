@@ -146,10 +146,16 @@ public actor SQLiteTimetable: TimetableQuerying {
 
             found += try departures(
                 on: day, from: originIDs, to: destinationIDs, routes: routes?.sorted(),
-                notBefore: AdelaideCalendar.secondsIntoServiceDay(of: after, on: day), limit: limit)
+                notBefore: Self.wholeSecondsUp(from: AdelaideCalendar.date(on: day, secondsIntoServiceDay: 0), to: after), limit: limit)
             found.sort(by: Self.inDepartureOrder)
         }
         return Array(found.prefix(limit))
+    }
+
+    /// Timetable times are whole seconds. Rounding `after` up keeps a service
+    /// that left half a second ago off the list.
+    private static func wholeSecondsUp(from start: Date, to after: Date) -> Int {
+        Int(after.timeIntervalSince(start).rounded(.up))
     }
 
     public func calls(tripID: Int, serviceDate: ServiceDate) async throws -> [StopCall] {

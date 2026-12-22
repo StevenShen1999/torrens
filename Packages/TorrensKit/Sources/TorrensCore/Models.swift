@@ -9,14 +9,15 @@ public enum Mode: Int, Codable, Sendable, CaseIterable {
     case coach = 701
     case schoolBus = 712
 
-    /// Maps any GTFS route type, including extended 7xx types, to a mode.
+    /// Maps any GTFS route type, basic or extended, to a mode. Keep in step
+    /// with `mode_bit` in `pipeline/torrens_pipeline/compile.py`.
     public init(routeType: Int) {
         switch routeType {
-        case 0: self = .tram
-        case 2: self = .train
-        case 4: self = .ferry
+        case 0, 5, 900..<1000: self = .tram
+        case 1, 2, 12, 100..<200, 400..<700: self = .train
+        case 4, 1000..<1100, 1200: self = .ferry
         case 712: self = .schoolBus
-        case 700..<800: self = .coach
+        case 200..<300, 700..<800: self = .coach
         default: self = .bus
         }
     }
