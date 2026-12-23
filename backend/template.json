@@ -1,0 +1,131 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Torrens real-time backend: one Python function behind a public function URL. The stack creates the function with placeholder code; deploy.sh then uploads the real code.",
+  "Parameters": {
+    "FunctionName": {
+      "Type": "String",
+      "Default": "torrens-realtime",
+      "AllowedPattern": "[a-zA-Z0-9-_]{1,64}",
+      "Description": "Name of the Lambda function and of its log group."
+    },
+    "ReservedConcurrency": {
+      "Type": "Number",
+      "Default": 1,
+      "MinValue": -1,
+      "MaxValue": 100,
+      "Description": "The flood guard. The most copies of the function that may run at once; the function URL then allows ten requests a second per copy. 0 switches the function off: every request gets HTTP 429. -1 sets no limit of its own, for an account that refuses a reservation."
+    },
+    "SystemLogLevel": {
+      "Type": "String",
+      "Default": "WARN",
+      "AllowedValues": ["WARN", "INFO", "DEBUG"],
+      "Description": "WARN keeps Lambda's own START and REPORT lines out of the log, so each request writes one line. INFO adds them, to see billed time and cold starts."
+    }
+  },
+  "Conditions": {
+    "HasReservedConcurrency": {
+      "Fn::Not": [{ "Fn::Equals": [{ "Ref": "ReservedConcurrency" }, -1] }]
+    }
+  },
+  "Resources": {
+    "LogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete",
+      "Properties": {
+        "LogGroupName": { "Fn::Sub": "/aws/lambda/${FunctionName}" },
+        "RetentionInDays": 14
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": { "Service": "lambda.amazonaws.com" },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "write-own-log",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  "Resource": { "Fn::GetAtt": ["LogGroup", "Arn"] }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Function": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": { "Ref": "FunctionName" },
+        "Description": "Torrens real-time predictions for a handful of trips.",
+        "Runtime": "python3.14",
+        "Architectures": ["arm64"],
+        "Handler": "index.handler",
+        "MemorySize": 512,
+        "Timeout": 15,
+        "Role": { "Fn::GetAtt": ["Role", "Arn"] },
+        "ReservedConcurrentExecutions": {
+          "Fn::If": ["HasReservedConcurrency", { "Ref": "ReservedConcurrency" }, { "Ref": "AWS::NoValue" }]
+        },
+        "LoggingConfig": {
+          "LogGroup": { "Ref": "LogGroup" },
+          "LogFormat": "JSON",
+          "ApplicationLogLevel": "INFO",
+          "SystemLogLevel": { "Ref": "SystemLogLevel" }
+        },
+        "Code": {
+          "ZipFile": "import json\n\n\ndef handler(event, context):\n    # Placeholder from template.json. deploy.sh replaces it with the real code.\n    return {\n        \"statusCode\": 503,\n        \"headers\": {\"Content-Type\": \"application/json; charset=utf-8\", \"Cache-Control\": \"no-store\"},\n        \"body\": json.dumps({\"error\": \"the function code has not been uploaded yet\"}),\n    }\n"
+        }
+      }
+    },
+    "Url": {
+      "Type": "AWS::Lambda::Url",
+      "Properties": {
+        "TargetFunctionArn": { "Fn::GetAtt": ["Function", "Arn"] },
+        "AuthType": "NONE"
+      }
+    },
+    "UrlPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": { "Ref": "Function" },
+        "Action": "lambda:InvokeFunctionUrl",
+        "Principal": "*",
+        "FunctionUrlAuthType": "NONE"
+      }
+    },
+    "UrlInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": { "Ref": "Function" },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "*",
+        "InvokedViaFunctionUrl": true
+      }
+    }
+  },
+  "Outputs": {
+    "FunctionName": {
+      "Description": "The Lambda function.",
+      "Value": { "Ref": "Function" }
+    },
+    "FunctionUrl": {
+      "Description": "The public base URL. It ends with a slash; the route is v1/predictions.",
+      "Value": { "Fn::GetAtt": ["Url", "FunctionUrl"] }
+    }
+  }
+}

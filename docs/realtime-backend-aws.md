@@ -1,0 +1,271 @@
+# Run the real-time backend as one on-demand Lambda function
+
+**Summary.** A new AWS account no longer gets 12-month allowances: it gets US$100 to US$200 of credits, a Free plan that closes after six months, and the "always free" monthly allowances, which never expire. Polling the real-time feed every 60 seconds uses under 10% of every always-free allowance. At one to ten phones the cheapest and simplest design does not poll at all.
+
+**Recommendation.** Design (d): one Python Lambda function behind a function URL. It fetches the upstream feed when a phone asks, keeps it in memory until upstream's next refresh, and answers with about 1 KB per trip. Expected cost: **US$0 a month on the Free plan, and US$0 a month after moving to the Paid plan.** Move to design (b) when one of the triggers below fires.
+
+**Status.** Research, written before anything was built. The function has since been built and deployed; see the next section. Every source was read on 23 December 2026. Numbers in square brackets refer to [Sources](#sources). `[unverified]` marks what I could not confirm; the full list is at the end.
+
+## Recommended design
+
+**Built and deployed.** The function is in [`backend/`](../backend/README.md) and has run in `ap-southeast-2` since 23 December 2026. Its contract replaces the sketch below: the app asks for whole trips, with no `stop` parameter. It also serves vehicle positions and service alerts.
+
+The account's concurrency quota turned out to be 10, so Lambda refuses any flood guard until the quota is raised [41]. Until then the quota is the only cap, and a flood could cost about US$58 a day. `backend/README.md` has the measurements and the steps to set the guard.
+
+`phone -> function URL -> Lambda -> upstream feed (cached in memory) -> small JSON`
+
+The app asks for the trips it is about to show:
+
+```
+GET /v1/predictions?feed=1734&stop=6702&trips=1086155,1086160
+200 {"feed":1734,"as_of":1797990308,"predictions":[{"trip":"1086155","seq":14,"arrival":1797990361}]}
+409 {"feed":1735}
+```
+
+- `feed` is the bundle's `meta.feed_version`. The real-time feed does not carry it, so the function reads upstream's `version.txt`, as the pipeline does. It answers `409` when the two differ.
+- `as_of` is the feed's own timestamp. The app drops an answer that is too old and shows the timetable.
+- The function is not attached to a VPC, uses 512 MB on Arm, and logs one line per request.
+
+Move to design (b) when any of these happens:
+
+- the app needs the server to watch trips whilst it is closed (push alerts);
+- more than about 50 people use it at once, so several function copies each fetch upstream;
+- the publisher asks for one steady poller.
+
+The HTTP contract stays the same; only where the function reads the feed changes.
+
+## Design comparison
+
+"After" means on the Paid plan once credits are gone. Costs are for one to ten phones.
+
+| | (a) Poller, S3, CloudFront | (b) Poller, DynamoDB, reader function | (c) One always-on instance | (d) On-demand function |
+|---|---|---|---|---|
+| Cost a month, Free plan | US$0 (US$0.29 of credits) | US$0 | US$0 (US$5 of credits) | US$0 |
+| Cost a month, after | US$0.30 at 60 s; US$0.55 at 30 s | US$0 | US$5 Lightsail; US$8.43 EC2 `t4g.nano` | US$0 |
+| Data age added to upstream's own 0 to 60 s | 0 to 60 s, plus CDN cache time | 0 to 60 s | A few seconds | None |
+| How the app asks | Downloads one whole-network file (38 KB gzipped) and filters it. Per-trip files cost too much. | The query above; the reader fetches the matching items | The query above | The query above |
+| Upstream is down | Last file stays; app checks `as_of` | Last items stay; app checks `as_of` | Last copy stays in memory | Error, or the last copy if the function is still warm |
+| To operate | Function, schedule, bucket, distribution | Two functions, schedule, table | OS patches, process restarts, TLS certificate, an IP address | One function |
+| What upstream sees | One poller: 44,640 requests a month | One poller: 44,640 requests a month | One poller | At most one request per refresh per warm function copy; none when nobody is looking |
+
+- **Instance costs.** Lightsail's smallest plan with IPv4 is US$5 a month [25]. A `t4g.nano` is US$3.94, plus US$3.72 for its public IPv4 address, plus US$0.77 for 8 GB of disk [10][26]. A `t4g.small` trial gives 750 free hours a month until 31 December 2027 [24]; the address and disk still cost US$4.49.
+- **CloudFront's flat-rate Free plan** never bills for overage, but an account that is "using AWS Free Tier" cannot have one [17].
+
+## The free tier today
+
+| | Account opened on or after 15 July 2025 | Account opened before |
+|---|---|---|
+| Credits | US$100 at sign-up, up to US$100 more for five US$20 activities [1][2] | None |
+| 12-month allowances (EC2 750 hours, S3 5 GB, API Gateway 1M calls) | None; these services are paid from credits [1][5][23] | Yes, for 12 months from opening; the last ended in July 2026 [5] |
+| Always-free allowances | Yes, on both plans, with no end date [3][6] | Yes |
+
+- **Free plan.** AWS cannot charge you. It ends after six months or when credits run out, whichever is first [1]. The account then closes. AWS keeps the data for 90 days, and upgrading within that window keeps the account [2].
+- **Paid plan.** Credits pay the bills first. After that AWS charges standard prices. The upgrade cannot be reversed [3].
+- **Credit expiry.** AWS's pages disagree: 12 months after opening in the terms [4], six months in two FAQ answers [3].
+- **Eligibility.** Anyone who has held an AWS account before gets neither the Free plan nor credits [3].
+- **New sign-up flow (since September 2026).** It fixes the Region by country: Australia gets Sydney, `ap-southeast-2` [7]. On the Paid plan it offers a spend limit that pauses the project [8].
+
+## Allowances that matter
+
+Prices are for Sydney, in US dollars, from the AWS price list [10].
+
+| Service | Allowance for a new account | Expires | Price beyond it | Source |
+|---|---|---|---|---|
+| Lambda | 1,000,000 requests and 400,000 GB-seconds a month | Never | US$0.20 per million requests; US$0.0000133334 per GB-second on Arm | [9][10] |
+| Lambda function URL | No charge of its own; calls count as Lambda requests | Never | As Lambda | [12] |
+| EventBridge Scheduler | 14,000,000 invocations a month; at most one a minute per schedule | Never | US$1.20 per million | [13][14] |
+| DynamoDB | 25 GB, 25 write units and 25 read units a second, provisioned mode only | Never | On-demand: US$0.71 per million writes, US$0.1425 per million reads | [18][10] |
+| CloudFront, pay as you go | 1 TB out and 10,000,000 requests a month | Never | US$0.0125 per 10,000 HTTPS requests; US$0.114 per GB | [16][10] |
+| SQS | 1,000,000 requests a month | Never | US$0.40 per million | [20] |
+| CloudWatch | 5 GB of logs, 10 metrics, 10 alarms a month | Never | US$0.67 per GB ingested; US$0.033 per GB-month stored | [21][10] |
+| Data transfer out | 100 GB a month across services; inbound is free | Never | US$0.114 per GB | [22][10] |
+| S3 | None; paid from credits | | US$0.0055 per 1,000 PUTs; US$0.00044 per 1,000 GETs; US$0.025 per GB-month | [15][10] |
+| API Gateway | None; paid from credits | | US$1.29 per million HTTP API requests | [19][10] |
+| EC2 | None; paid from credits | | `t4g.nano` US$0.0053 an hour; public IPv4 US$0.005 an hour | [23][10][26] |
+| Lightsail | 90-day trial, Paid plan only | 90 days | US$5 a month with IPv4; US$3.50 IPv6-only | [25] |
+
+## Workload sizing
+
+### Measured on 23 December 2026, 12:14 pm Adelaide time
+
+Three fetches of each feed, no more.
+
+| Feed | Size | Gzipped | Refresh seen | Content |
+|---|---|---|---|---|
+| `trip_updates` | 257 KB | 86 KB | Every 60 s | 640 trips, 11,518 predictions, 5,860 stops, 161 routes |
+| `vehicle_positions` | 42 KB | 15 KB | Every 15 s | 430 vehicles |
+| `service_alerts` | 72 KB | 13 KB | Changed once in 6 minutes | 51 to 53 alerts |
+
+- Every prediction carried an arrival time only. No delays, departures or cancellations appeared.
+- Upstream does not compress its responses and sends no `ETag`.
+- One fetch took 0.14 to 0.29 s from the machine this research ran on.
+- Decoding `trip_updates` took 22 ms in Python 3.14 on an Apple M4 Max, with a hand-written standard-library decoder.
+- On Lambda the same decode should take about 0.25 s at 512 MB and 0.5 s at 256 MB `[unverified]`. Lambda gives one vCPU at 1,769 MB and less in proportion [11]. I assumed a Lambda core is three times slower than the Mac's.
+
+### A 31-day month against the allowances
+
+The poller budget is 2 s at 256 MB per poll, which is 0.5 GB-seconds `[unverified]`. `service_alerts` is polled every 5 minutes in both columns.
+
+| Item | 60 s polling | 30 s polling | Allowance | Share used |
+|---|---|---|---|---|
+| Function invocations | 53,568 | 98,208 | 1,000,000 | 5%; 10% |
+| Compute | 26,784 GB-s | 49,104 GB-s | 400,000 GB-s | 7%; 12% |
+| Scheduler invocations | 53,568 | 53,568 | 14,000,000 | 0.4% |
+| Bytes in | 12 to 15 GB | 24 to 29 GB | Inbound is free | |
+| DynamoDB writes (snapshot as 32 gzipped items, about 80 units per poll) | 1.3 a second | 2.7 a second | 25 a second | 5%; 11% |
+| S3 writes (one snapshot object per poll) | 53,568 PUTs, US$0.29 | 98,208 PUTs, US$0.54 | None | |
+| Storage | Under 1 MB | Under 1 MB | 25 GB (DynamoDB) | 0% |
+| Requests from ten phones | 18,600 | 18,600 | 1,000,000 | 2% |
+| Bytes out at 5 KB an answer (five trips) | 93 MB | 93 MB | 100 GB | 0.1% |
+| Logs at 0.3 KB an invocation `[unverified]` | 16 MB | 30 MB | 5 GB | 1% |
+
+- A phone is assumed open 30 minutes a day, refreshing every 30 s: 1,860 requests a month.
+- Design (d) has no poller rows. Ten phones cost at most 18,600 fetches and about 4,650 GB-seconds a month, 1% of the allowance.
+- Polling every 30 s gains little: upstream refreshes every 60 s.
+- The 30 s column assumes a second invocation, not a sleep. One invocation that sleeps 30 s costs 357,120 GB-seconds, 89% of the allowance.
+
+### Fan-out is what costs money
+
+One poll touches 5,860 stops and 161 routes.
+
+| Output per poll | Monthly cost at 60 s |
+|---|---|
+| One S3 object per stop | 262 million PUTs, US$1,439 |
+| One S3 object per route | 7.2 million PUTs, US$39.53 |
+| One DynamoDB item per stop | 98 writes a second, four times the free 25 |
+| One DynamoDB item per trip | 11 writes a second; near the limit at 30 s |
+| One whole-network snapshot | US$0.29 on S3; free on DynamoDB |
+
+### Vehicle positions every 15 seconds
+
+A plain schedule cannot do it: EventBridge Scheduler fires at most once a minute [14].
+
+| Way | Cost | Verdict |
+|---|---|---|
+| One invocation a minute that loops and sleeps, 128 MB | 334,800 GB-seconds, 84% of the allowance | Fits alone; leaves little for anything else |
+| Four SQS messages a minute with delays | About 45,000 GB-seconds; Lambda's own queue polling may use most of SQS's 1,000,000 requests `[unverified]` | Fits, with more parts |
+| Design (c) | US$5 a month | Works natively |
+| Design (d) | None when nobody looks | Works: fetch on request, cache for 15 s |
+
+## Python specifics
+
+- **Runtime.** Lambda supports `python3.11` to `python3.15`, on x86_64 and arm64. `python3.11` is deprecated on 30 June 2027 [28]. Use `python3.14` on arm64.
+- **Decoder.** Use the hand-written one: about 70 lines and no dependencies, like the pipeline. Keep `gtfs-realtime-bindings` as a test-only dependency and compare the two in a unit test.
+
+| Decoder | Decode 257 KB | Import | Package |
+|---|---|---|---|
+| Hand-written, standard library | 22 ms | None | A few KB of source |
+| `protobuf` 7.37.1 (compiled) with `gtfs-realtime-bindings` 3.0.0 | 5 ms | 13 ms warm; 341 ms on first run | 360 KB wheel per architecture; 3.0 MB unpacked [29] |
+| `protobuf` 7.37.1, pure-Python mode | 68 ms | 19 ms | 181 KB wheel [29] |
+
+- **Packaging.** A zip. It needs no layer and no container. The zip limit is 50 MB, 250 MB unpacked [30].
+- **Cold start.** Lambda bills start-up time [39], and SnapStart for Python costs extra [40]. Leave SnapStart off.
+- **Infrastructure as code.** Use AWS SAM: one YAML file, `sam build`, `sam deploy --guided`. It has `FunctionUrlConfig` for the URL and `ScheduleV2` for a later poller [31]. Version 1.175.0 came out on 10 December 2026.
+
+| Tool | Why not |
+|---|---|
+| CDK | Needs Node.js 22 and a bootstrap stack: a bucket, a container registry and five roles |
+| Terraform | Needs a state file kept somewhere; Business Source License |
+| Plain CloudFormation | Works, but does not install dependencies or build the zip |
+
+- **Local testing.** Keep the handler thin. Test `decode(bytes)` and `answer(feed, stop, trips)` with `unittest` on saved feed samples, as the pipeline tests do. `sam local invoke` is optional and needs Docker.
+
+## Ways this stops being free
+
+| Cause | Cost | How to avoid it |
+|---|---|---|
+| The Free plan ends at six months | The account closes | Upgrade to the Paid plan before then [2] |
+| A function attached to a VPC needs a NAT gateway | US$0.059 an hour (US$44 a month) plus US$0.059 per GB [10][27] | Never attach the function to a VPC |
+| A public IPv4 address on an instance | US$3.72 a month [26] | Lambda has none |
+| Logs kept forever by default | US$0.67 per GB beyond 5 GB [21] | Set retention to 14 days; never log the feed |
+| DynamoDB in on-demand mode | US$2.54 a month for the poller's writes | Provisioned mode, 25 units or fewer [18] |
+| Per-stop or per-route files | US$39 to US$1,439 a month | One snapshot, or shards by trip |
+| API Gateway | US$1.29 per million; no always-free allowance [19] | Function URL |
+| Someone floods the public URL | About US$6 a day at the built default of ten requests a second, mostly data out at US$0.114 per GB: the largest answer is 51 KB. About US$58 a day as deployed, with no guard. | Reserved concurrency caps a function URL at ten requests a second per unit; zero switches it off [12] |
+| Provisioned concurrency or SnapStart | Billed, and provisioned concurrency loses the free tier [9][40] | Leave both off |
+| Small extras | Route 53 zone US$0.50, Secrets Manager secret US$0.40, KMS key US$1 a month | Use none; the feed needs no key |
+| Credit-earning activities | Most spend credits [2] | Do only the ones the design needs |
+
+Guards, strongest first:
+
+1. **Free plan.** It cannot be charged [2].
+2. **Spend limit.** New sign-up flow, Paid plan only. The minimum is US$20 a month, and AWS pauses the project at the limit [8].
+3. **Zero-spend budget.** A template that emails you once spending passes the free tier. It only notifies, and its data is 8 to 12 hours behind [32]. Budget actions cannot stop a Lambda function.
+4. **Free tier alerts.** On by default; an email at 85% of each allowance [6].
+
+## Feed terms
+
+- **Licence.** Creative Commons Attribution. The publisher's developer page covers GTFS and GTFS Realtime in one statement and links to version 4.0 [33]. The Data.SA record for the real-time feeds also says 4.0 [36]. The publisher's copyright page says 3.0 Australia [37].
+- **Attribution requested.** "Adelaide Metro – Department for Infrastructure and Transport, South Australia" [33]. `README.md` already carries it. The licence also needs a link to the licence, a note that the data was changed, and no implied endorsement [35]. Logos and emblems are excluded.
+- **Rate limits.** None published for GTFS Realtime. A 2018 document limits the older SIRI service to four requests a second per IP address [38].
+- **Caching and redistribution.** The publisher says nothing. The licence allows redistribution with credit [35].
+- **Access.** No key and no registration. The API description calls the feed a "BETA release" and gives no uptime promise [34].
+
+## Decisions to make
+
+1. Start with design (d), or build the poller (b) now? I recommend (d).
+2. Have you held an AWS account before? If so you get no Free plan and no credits; the design still costs US$0.
+3. Use the new sign-up flow? I recommend it: it gives Sydney and the spend limit.
+4. Hand-written decoder, or the `protobuf` package? I recommend hand-written.
+5. Should the first release include `service_alerts` and `vehicle_positions`? I recommend alerts now and positions later.
+6. Tell the publisher about the backend? Its terms are silent on re-serving, so a short note is a courtesy.
+7. After a new static release the app's bundle can be six hours behind, and the backend answers `409` until it updates. Is that gap acceptable?
+
+## Not verified
+
+- Billed run times and log sizes on Lambda. The deployed function answered a cold first request in 0.57 s and a predictions request that had to fetch the feed in 0.41 s, measured from Adelaide with the network included. Billed durations were not read.
+- Feed sizes come from one midday in a holiday week. An earlier sample was 320 KB.
+- That usage inside an always-free allowance leaves credits untouched: my reading of [1] and [3].
+- That new accounts lack the 12-month allowances: a 2025 AWS blog says so [5], but some pricing pages still show the old wording.
+- That the Lambda allowance covers Arm and function URL calls: the price list shows one allowance and no exclusion.
+- Whether a spend limit can be overshot before the pause takes effect.
+- How often `service_alerts` refreshes. The documentation says every 5 minutes [34]. My first sample was 13.5 minutes old.
+- The `service_alerts` header timestamp. In all three samples it read 10.5 hours ahead, as if Adelaide local time were labelled UTC.
+- The publisher's view on re-serving its data.
+- Whether AWS's documented `pip` command installs the compiled `protobuf` wheel; its platform tag suggests not.
+
+## Sources
+
+All read on 23 December 2026.
+
+1. https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier.html
+2. https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html
+3. https://aws.amazon.com/free/free-tier-faqs/
+4. https://aws.amazon.com/free/terms/
+5. https://aws.amazon.com/blogs/aws/aws-free-tier-update-new-customers-can-get-started-and-explore-aws-with-up-to-200-in-credits/
+6. https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/tracking-free-tier-usage.html
+7. https://docs.aws.amazon.com/accounts/latest/reference/project-regions.html
+8. https://docs.aws.amazon.com/accounts/latest/reference/create-spend-limit.html
+9. https://aws.amazon.com/lambda/pricing/
+10. AWS price list, published 7 to 22 December 2026: `https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/<service>/current/ap-southeast-2/index.json` for `AWSLambda`, `AWSEvents`, `AmazonS3`, `AmazonDynamoDB`, `AmazonApiGateway`, `AWSQueueService`, `AmazonCloudWatch`, `AWSDataTransfer`, `AmazonEC2`, `AmazonVPC` and `AmazonLightsail`; and https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonCloudFront/current/index.json
+11. https://docs.aws.amazon.com/lambda/latest/dg/configuration-memory.html
+12. https://docs.aws.amazon.com/lambda/latest/dg/urls-configuration.html and https://docs.aws.amazon.com/lambda/latest/dg/furls-http-invoke-decision.html
+13. https://aws.amazon.com/eventbridge/pricing/
+14. https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html
+15. https://aws.amazon.com/s3/pricing/
+16. https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/
+17. https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/flat-rate-pricing-plan.html
+18. https://aws.amazon.com/dynamodb/pricing/provisioned/
+19. https://aws.amazon.com/api-gateway/pricing/
+20. https://aws.amazon.com/sqs/pricing/
+21. https://aws.amazon.com/cloudwatch/pricing/
+22. https://aws.amazon.com/ec2/pricing/on-demand/
+23. https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-free-tier-usage.html
+24. https://aws.amazon.com/ec2/faqs/
+25. https://aws.amazon.com/lightsail/pricing/ and https://aws.amazon.com/free/
+26. https://aws.amazon.com/vpc/pricing/
+27. https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html
+28. https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
+29. https://pypi.org/pypi/protobuf/json and https://pypi.org/pypi/gtfs-realtime-bindings/json
+30. https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
+31. https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-property-function-functionurlconfig.html, https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-property-function-schedulev2.html and https://github.com/aws/aws-sam-cli/releases
+32. https://docs.aws.amazon.com/cost-management/latest/userguide/budget-templates.html and https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html
+33. https://www.adelaidemetro.com.au/developer-info
+34. https://gtfs.adelaidemetro.com.au/gtfsr-feed-v1-swagger-apigateway.yaml
+35. https://creativecommons.org/licenses/by/4.0/
+36. https://data.sa.gov.au/data/dataset/adelaide-metro-real-time-passenger-information
+37. https://www.adelaidemetro.com.au/copyright-and-privacy
+38. https://data.sa.gov.au/data/dataset/e794a379-fbf5-457f-b195-7a0be974cc69/resource/0baea3d4-ed8f-47c6-97b7-ba4edb2ba503/download/adelaide-metro-realtime-developer-information.pdf
+39. https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html
+40. https://docs.aws.amazon.com/lambda/latest/dg/snapstart.html
+41. https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html
