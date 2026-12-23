@@ -29,10 +29,13 @@ The bundle format is the contract between the two: `schema/bundle.sql`.
 | `…/Sources/TorrensCore/` | Models, protocols, Adelaide calendar, saved trips |
 | `…/Sources/TorrensTimetable/` | `SQLiteTimetable`: queries over a bundle |
 | `…/Sources/TorrensUpdate/` | `BundleUpdater`: check, download, verify, install |
+| `…/Sources/TorrensLive/` | `LiveClient`: live times, vehicles and alerts from the backend |
 | `…/Tests/Fixtures/` | The mini bundle, its `.xz` and manifest (see its README) |
 | `Packages/TorrensUI/` | SwiftUI screens and view models (iOS only) |
 | `App/` | The app target: wires the real services together |
 | `UITests/` | One UI smoke test of the whole app on the mini bundle |
+| `tools/journey-reference/` | Python reference journey planner, to check the Swift one against |
+| `tools/check-backend.sh` | Checks that a deployed live-data backend answers correctly |
 | `project.yml` | XcodeGen spec; `Torrens.xcodeproj` is generated, not committed |
 
 ## Commands
@@ -70,6 +73,22 @@ xcodebuild test -project Torrens.xcodeproj -scheme Torrens -destination 'platfor
 - Saved data refers to stops by GTFS `stop_id` and routes by GTFS `route_id`,
   which are stable across feed versions. Trip ids are not.
 
+## Local settings
+
+The address of the live-data backend is not in this repository. To build an app
+that shows live times, vehicles and alerts, create `Local.xcconfig` in the
+repository root (it is git-ignored) and run `xcodegen generate` again:
+
+```
+// "//" starts a comment in an xcconfig file, so the address is written like this.
+TORRENS_LIVE_URL = https:/$()/your-function-url.lambda-url.ap-southeast-2.on.aws
+```
+
+Without the file the app builds and runs as a timetable-only app.
+
+To check that the backend is answering, run `tools/check-backend.sh`. It reads
+the address from `Local.xcconfig`, or takes it as an argument.
+
 ## Launch environment variables
 
 For tests and local runs of the app:
@@ -78,6 +97,10 @@ For tests and local runs of the app:
 - `TORRENS_MANIFEST_URL`: overrides the manifest URL; `file://` works.
 - `TORRENS_BUNDLE_PATH`: opens this bundle file directly at launch.
 - `TORRENS_PREVIEW=1`: runs on in-memory preview data, no bundle needed.
+- `TORRENS_LIVE_URL`: overrides the live-data backend address; empty turns
+  live data off.
+- `TORRENS_OPEN`: `journey`, `map` or `alerts` starts the app on that screen
+  with a sample journey. Use with `TORRENS_PREVIEW=1`.
 - `TORRENS_NOW`: an ISO 8601 time such as `2027-01-03T20:45:00Z`. The app's
   clock starts there at launch and ticks on. For tests on the mini bundle,
   whose dates are fixed.

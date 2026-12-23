@@ -1,5 +1,6 @@
 import SwiftUI
 import TorrensCore
+import TorrensLive
 import TorrensTimetable
 import TorrensUI
 import TorrensUpdate
@@ -39,6 +40,8 @@ extension AppServices {
     /// - `TORRENS_PREVIEW=1`: uses the in-memory preview services instead, so
     ///   the UI can be run without a timetable bundle.
     /// - `TORRENS_NOW`: see `TorrensApp.clock()`.
+    /// - `TORRENS_LIVE_URL`: overrides the backend address from Info.plist.
+    ///   Empty means no live data.
     static func live() -> AppServices {
         let environment = ProcessInfo.processInfo.environment
         if environment["TORRENS_PREVIEW"] == "1" { return .preview() }
@@ -53,12 +56,22 @@ extension AppServices {
             ?? ""
         let manifestURL = URL(string: manifestString) ?? URL(string: "https://example.invalid/manifest.json")!
 
+        // Live data is optional: without an address the app is timetable only.
+        let liveString =
+            environment["TORRENS_LIVE_URL"]
+            ?? Bundle.main.object(forInfoDictionaryKey: "TorrensLiveURL") as? String
+            ?? ""
+        let live = URL(string: liveString).flatMap { url in
+            url.scheme?.hasPrefix("http") == true && url.host != nil ? LiveClient(baseURL: url) : nil
+        }
+
         let services = AppServices(
             savedTrips: SavedTripStore(fileURL: stateDirectory.appending(path: "saved-trips.json")),
             updater: BundleUpdater(
                 manifestURL: manifestURL,
                 directory: stateDirectory.appending(path: "Timetable", directoryHint: .isDirectory)
             ),
+            live: live,
             open: { try SQLiteTimetable(url: $0) }
         )
         if let path = environment["TORRENS_BUNDLE_PATH"] {

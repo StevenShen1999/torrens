@@ -1,0 +1,5 @@
+// Build settings for the app target. project.yml holds the real ones; this
+// file exists to pull in settings that must not be committed.
+//
+// Local.xcconfig is optional and git-ignored. See "Local settings" in README.md.
+#include? "Local.xcconfig"

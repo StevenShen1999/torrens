@@ -85,7 +85,7 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(
             manifest,
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "feed_version": 9001,
                 "valid_from": "2027-01-04",
                 "valid_to": "2027-04-30",
@@ -97,7 +97,16 @@ class CliTestCase(unittest.TestCase):
                     "uncompressed_bytes": len(bundle),
                     "uncompressed_sha256": hashlib.sha256(bundle).hexdigest(),
                 },
-                "stats": {"trips": 15, "stops": 14, "routes": 4, "patterns": 5, "timings": 6},
+                "stats": {
+                    "trips": 15,
+                    "stops": 14,
+                    "routes": 4,
+                    "patterns": 5,
+                    "timings": 6,
+                    "links": 8,
+                    "shapes": 5,
+                    "trips_with_line": 14,
+                },
             },
         )
         return manifest
@@ -108,6 +117,7 @@ class BuildTests(CliTestCase):
         code, stdout, stderr = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out)
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("compiled feed 9001: 15 trips, 14 stops", stdout)
+        self.assertIn("8 links, 5 route lines (14 trips have one)", stdout)
         self.assert_built()
 
     def test_build_from_a_zip(self):
@@ -134,7 +144,7 @@ class BuildTests(CliTestCase):
     def test_build_reports_the_version_to_the_workflow(self):
         os.environ["GITHUB_OUTPUT"] = str(self.tmp / "github_output")
         self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out)
-        self.assertEqual((self.tmp / "github_output").read_text(), "publish=true\nversion=9001\nbundle=torrens-9001.sqlite.xz\n")
+        self.assertEqual((self.tmp / "github_output").read_text(), "publish=true\nversion=9001\nbundle=torrens-9001.sqlite.xz\nschema=2\n")
 
     def test_zip_with_a_path_traversal_member_is_rejected(self):
         zip_path = zip_feed(self.tmp / "feed.zip", extra=[("../evil.txt", "x")])
@@ -179,11 +189,26 @@ class BuildTests(CliTestCase):
         self.assert_no_output()
 
     def test_bundle_url_base_makes_the_bundle_address_absolute(self):
-        base = "https://example.test/releases/download/feed-{version}/"
+        base = "https://example.test/releases/download/feed-{version}-v{schema}/"
         code, _, _ = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out, "--bundle-url-base", base)
         self.assertEqual(code, 0)
         manifest = json.loads((self.out / "manifest.json").read_text())
-        self.assertEqual(manifest["bundle"]["url"], "https://example.test/releases/download/feed-9001/torrens-9001.sqlite.xz")
+        self.assertEqual(manifest["bundle"]["url"], "https://example.test/releases/download/feed-9001-v2/torrens-9001.sqlite.xz")
+
+    def test_the_same_feed_is_published_again_when_the_published_bundle_is_in_an_older_format(self):
+        previous = self.tmp / "previous.json"
+        previous.write_text(json.dumps({"schema_version": 1, "feed_version": 9001, "stats": {"trips": 15}}))
+        code, stdout, _ = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out, "--previous-manifest", previous)
+        self.assertEqual(code, 0)
+        self.assertNotIn("nothing to publish", stdout)
+        self.assert_built()
+        # The same feed in the current format is not published twice.
+        shutil.rmtree(self.out)
+        previous.write_text(json.dumps({"schema_version": 2, "feed_version": 9001, "stats": {"trips": 15}}))
+        code, stdout, _ = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out, "--previous-manifest", previous)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to publish", stdout)
+        self.assert_no_output()
 
     def test_a_version_that_is_already_published_is_not_published_again(self):
         os.environ["GITHUB_OUTPUT"] = str(self.tmp / "github_output")
@@ -258,6 +283,25 @@ class ValidationRefusalTests(CliTestCase):
         self.today = date(2027, 2, 1)
         self.assert_refused("no trip runs in the 7 days from 2027-02-01", "--gtfs-dir", feed)
 
+    def test_refuses_a_feed_without_shapes(self):
+        # shapes.txt is optional in the zip and for the compiler, but a release without route lines is not published.
+        message = "only 0 of 15 trips (0.0%) have a route line; the limit is 90% (is shapes.txt missing?)"
+        feed = self.tmp / "feed"
+        shutil.copytree(FIXTURE, feed)
+        (feed / "shapes.txt").unlink()
+        self.assert_refused(message, "--gtfs-dir", feed)
+        self.assert_refused(message, "--zip", zip_feed(self.tmp / "feed.zip", skip=["shapes.txt"]))
+
+    def test_refuses_a_bundle_with_no_walking_links(self):
+        # Every stop a kilometre or more from the next, and no stations.
+        feed = self.tmp / "feed"
+        shutil.copytree(FIXTURE, feed)
+        lines = (feed / "stops.txt").read_text().splitlines()
+        rows = [line.split(",") for line in lines[1:]]
+        spread = [lines[0]] + [f"{row[0]},,Stop {row[0]},,{-34.0 - index / 100},138.6,,,,,," for index, row in enumerate(rows)]
+        (feed / "stops.txt").write_text("\n".join(spread) + "\n")
+        self.assert_refused("the bundle has no walking links between stops", "--gtfs-dir", feed)
+
     def test_refuses_a_large_drop_in_stops_or_routes(self):
         previous = self.previous_manifest(trips=15, stops=30, routes=10)
         self.assert_refused("stops dropped by 53.3% since the previous release (30 to 14)", "--gtfs-dir", FIXTURE, "--previous-manifest", previous)
@@ -326,6 +370,26 @@ class CheckTests(CliTestCase):
             self.check("--manifest", self.manifest),
             (0, ["upstream feed_version: 1733", "published feed_version: 1730", "changed: true"], "changed=true\nversion=1733\n"),
         )
+
+    def test_an_older_bundle_format_is_changed_even_for_the_same_feed(self):
+        self.manifest.write_text(json.dumps({"schema_version": 1, "feed_version": 1733}))
+        self.assertEqual(
+            self.check("--manifest", self.manifest),
+            (
+                0,
+                [
+                    "upstream feed_version: 1733",
+                    "published feed_version: 1733",
+                    "published schema_version: 1 (this pipeline writes 2)",
+                    "changed: true",
+                ],
+                "changed=true\nversion=1733\n",
+            ),
+        )
+        # The current format, or a manifest that states none, is not a reason to publish again.
+        for manifest in ({"schema_version": 2, "feed_version": 1733}, {"feed_version": 1733}):
+            self.manifest.write_text(json.dumps(manifest))
+            self.assertEqual(self.check("--manifest", self.manifest)[2], "changed=false\nversion=1733\n")
 
     def test_same_version_is_unchanged(self):
         self.manifest.write_text(json.dumps({"feed_version": 1733}))

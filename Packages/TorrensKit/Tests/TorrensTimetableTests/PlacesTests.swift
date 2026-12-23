@@ -16,8 +16,8 @@ import TorrensCore
     }
 
     @Test func findsByNameWhateverTheCase() async throws {
-        #expect(try await timetable.searchPlaces(matching: "MIDWAY", limit: 20) == [Mini.midway])
-        #expect(try await timetable.searchPlaces(matching: "city st", limit: 20) == [Mini.city])
+        #expect(try await timetable.searchPlaces(matching: "MIDWAY", limit: 1) == [Mini.midway])
+        #expect(try await timetable.searchPlaces(matching: "city sta", limit: 20) == [Mini.city])
         #expect(try await timetable.searchPlaces(matching: "farville", limit: 20) == [Mini.farville])
     }
 
@@ -84,18 +84,77 @@ import TorrensCore
     }
 
     @Test func trimsTheTextAndIgnoresEmptyText() async throws {
-        #expect(try await search("  midway \n") == [500])
+        #expect(try await search("  midway sta \n") == [500])
         #expect(try await search("") == [])
         #expect(try await search("   ") == [])
     }
 
     @Test func treatsPatternCharactersAsPlainText() async throws {
-        for text in ["%", "_", "mid%", "c_ty", "*", "?", "[", "]", "mid*", "c?ty", "[c]ity", "[^x]", "\\", "'", "\""] {
+        for text in ["%", "_", "c_ty", "*", "?", "[", "]", "c?ty", "[c]ity", "[^x]", "\\", "'", "\""] {
             #expect(try await search(text) == [], "searching for \(text)")
         }
-        // Punctuation that is in a name matches itself.
+        // Punctuation separates words and is otherwise ignored, in the name
+        // and in the query.
         #expect(try await search("(general store)") == [401])
         #expect(try await search("farville - main") == [401])
+        #expect(try await search("farville main") == [401])
+        #expect(try await search("general*") == [401])
+    }
+
+    // MARK: Street types
+
+    @Test func aStreetTypeMatchesWrittenOutOrShort() async throws {
+        // "Stop 1 King St - North side" and "Stop 2 King St - North side".
+        #expect(try await search("king st") == [301, 302])
+        #expect(try await search("king street") == [301, 302])
+        #expect(try await search("King Street - north") == [301, 302])
+        // "Farville - Main St (General Store)".
+        #expect(try await search("main street") == [401])
+    }
+
+    @Test func aStreetTypeBeingTypedKeepsItsMatches() async throws {
+        for text in ["king s", "king st", "king str", "king stree", "king street"] {
+            #expect(try await search(text) == [301, 302], "searching for \(text)")
+        }
+    }
+
+    @Test func aStreetTypeWrittenOutMatchesThatWordOnly() async throws {
+        // "st" is the start of "Stop" and "Station"; "street" is not.
+        #expect(try await search("street") == [401, 301, 302, 303, 304])
+        // 100 is in North Tce, which no name says.
+        #expect(try await search("terrace") == [100])
+        #expect(try await search("north tce") == [100])
+    }
+
+    @Test func wordsAreReadTheSameWay() {
+        #expect(PlaceText.words(in: "Stop 42 Wright Rd - North side") == ["stop", "42", "wright", "rd", "north", "side"])
+        #expect(PlaceText.words(in: "O'Connell St / Café (Zone B)") == ["oconnell", "st", "cafe", "zone", "b"])
+        #expect(PlaceText.words(in: " - ") == [])
+        #expect(String(decoding: PlaceText.searchable("240 Wright Road, Para Vista"), as: UTF8.self) == " 240 wright rd para vista ")
+    }
+
+    // MARK: Suburbs and addresses
+
+    @Test func aSuburbFindsItsStopsAfterTheNamesThatSayIt() async throws {
+        // "Midway Station" by name, then the two stops in Queen St, Midway.
+        #expect(try await search("midway") == [500, 303, 304])
+        // "Hilltop Station" and "Zone A Hilltop Interchange" say it themselves.
+        #expect(try await search("hilltop") == [501, 305])
+        // "City Station" by name, then the stops in King St, City.
+        #expect(try await search("city") == [100, 301, 302])
+    }
+
+    @Test func wordsMayComeFromTheNameAndTheAddress() async throws {
+        #expect(try await search("queen street midway") == [303, 304])
+        #expect(try await search("midway queen") == [303, 304])
+        #expect(try await search("stop 3 midway") == [303])
+        #expect(try await search("king hilltop") == [])
+    }
+
+    @Test func aNumberAwayFromItsWordsIsAWholeNumber() async throws {
+        // 304 is at 90 Queen St: "9" alone is not its number.
+        #expect(try await search("queen 9") == [])
+        #expect(try await search("queen 90") == [304])
     }
 
     @Test func veryLongTextMatchesNothing() async throws {

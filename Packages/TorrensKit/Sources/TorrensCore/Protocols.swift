@@ -6,7 +6,8 @@ import Foundation
 /// - A place stands for itself plus its child stops (a station's platforms).
 ///   Results only ever contain top-level places, never children.
 /// - Times are computed in Adelaide time (`AdelaideCalendar`).
-/// - Only direct services are returned: one vehicle from origin to destination.
+/// - `destinations`, `routes` and `departures` cover direct services only: one
+///   vehicle from origin to destination. `journeys` adds changes of vehicle.
 public protocol TimetableQuerying: Sendable {
     func info() async throws -> TimetableInfo
 
@@ -38,6 +39,38 @@ public protocol TimetableQuerying: Sendable {
 
     /// Every stop of one service, in order. Empty if the trip is unknown.
     func calls(tripID: Int, serviceDate: ServiceDate) async throws -> [StopCall]
+
+    /// The next journeys from `origin` to `destination` that set off at or
+    /// after `after`, soonest first: direct services, and journeys with
+    /// changes of vehicle and short walks between nearby stops.
+    ///
+    /// - A journey has at least one ride and at most `options.maxChanges`
+    ///   changes. It may begin or end with a walk.
+    /// - Between getting off one vehicle and boarding the next there are at
+    ///   least `JourneyOptions.changeBufferSeconds`, plus the walking time
+    ///   when the two stops differ.
+    /// - A journey is left out when another sets off no earlier, arrives no
+    ///   later and has no more changes, and when it takes more than twice
+    ///   the quickest journey plus 30 minutes.
+    /// - Every ride carries its `boardSequence` and `alightSequence`.
+    /// - With `options.routes` set, the result is exactly the services
+    ///   `departures` returns for those routes, each as a one-ride journey.
+    /// - Service days, past-midnight trips and boarding restrictions are
+    ///   handled as in `departures`.
+    func journeys(from origin: Place, to destination: Place, options: JourneyOptions, after: Date, limit: Int) async throws -> [Journey]
+
+    /// The line a service follows between two of its stops, for drawing on a
+    /// map, from stop sequence `boardSequence` to `alightSequence` (0-based,
+    /// as `StopCall.sequence`). It starts and ends where the line passes the
+    /// two stops, which can be some metres from the stops' own positions
+    /// (`coordinates(ofStops:)`). When the timetable has no line for the
+    /// trip, the positions of the stops in between, in order. Empty if the
+    /// trip or a sequence is unknown.
+    func path(tripID: Int, serviceDate: ServiceDate, from boardSequence: Int, to alightSequence: Int) async throws -> [Coordinate]
+
+    /// Where stops are, by stop id (a platform's or a place's). Ids the
+    /// timetable does not have are missing from the result.
+    func coordinates(ofStops ids: [Int]) async throws -> [Int: Coordinate]
 }
 
 public enum UpdateStatus: Hashable, Sendable {
@@ -106,7 +139,7 @@ public struct BundleManifest: Codable, Hashable, Sendable {
 
 public enum BundleSchema {
     /// The bundle schema version this app can read (see schema/bundle.sql).
-    public static let supportedVersion = 1
+    public static let supportedVersion = 2
 }
 
 public enum TorrensError: Error, Equatable, Sendable {

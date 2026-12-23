@@ -13,10 +13,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .compile import CompileStats
+from .shapes import decode_points, decode_stops
 
 ADELAIDE = ZoneInfo("Australia/Adelaide")
 DEFAULT_MAX_TRIP_DROP = 0.30
 DAYS_AHEAD = 7  # a bundle with nothing running this soon is not worth installing
+MIN_LINE_PERCENT = 90  # fewer trips with a route line than this means shapes.txt is missing or broken
 
 
 class ValidationError(Exception):
@@ -57,9 +59,49 @@ SELECT EXISTS (
 """
 
 
+def _line_problems(db: sqlite3.Connection) -> list[str]:
+    """Route lines the app could not draw: blobs that do not decode, and lines
+    whose stop indexes do not fit the line or the pattern that uses them."""
+    stop_counts: dict[int, int | None] = {}  # shape id -> how many stops its line places; None when it does not decode
+    undecodable = []
+    rows = db.execute("SELECT id, typeof(points), typeof(stops), CAST(points AS BLOB), CAST(stops AS BLOB) FROM shape ORDER BY id")
+    for shape_id, points_type, stops_type, points_blob, stops_blob in rows:
+        try:
+            if (points_type, stops_type) != ("blob", "blob"):
+                raise ValueError
+            points, stops = decode_points(points_blob), decode_stops(stops_blob)
+            if len(points) < 2 or not stops or stops[-1] >= len(points):
+                raise ValueError
+            stop_counts[shape_id] = len(stops)
+        except ValueError:
+            stop_counts[shape_id] = None
+            undecodable.append(shape_id)
+    users = db.execute(
+        "SELECT p.shape_id, (SELECT COUNT(*) FROM pattern_stop s WHERE s.pattern_id = p.pattern_id) FROM pattern_shape p "
+        "UNION ALL "
+        "SELECT x.shape_id, (SELECT COUNT(*) FROM pattern_stop s WHERE s.pattern_id = t.pattern) "
+        "FROM trip_shape x LEFT JOIN trip t ON t.id = x.trip_id"
+    ).fetchall()
+    missing = sum(1 for shape_id, _ in users if shape_id not in stop_counts)
+    mismatched = sorted({shape_id for shape_id, count in users if stop_counts.get(shape_id) not in (None, count)})
+
+    problems = []
+    if undecodable:
+        problems.append(f"{len(undecodable)} route lines cannot be decoded (the first is shape {undecodable[0]})")
+    if mismatched:
+        problems.append(
+            f"{len(mismatched)} route lines do not have one stop index for each stop of a pattern that uses them "
+            f"(the first is shape {mismatched[0]})"
+        )
+    if missing:
+        problems.append(f"{missing} patterns or trips refer to a route line that is not in the bundle")
+    return problems
+
+
 def find_bundle_problems(bundle_path: Path | str, *, today: date) -> list[str]:
     """Problems that only the bundle's own rows show: rows that point at nothing,
-    and a timetable in which nothing runs soon."""
+    a timetable in which nothing runs soon, and missing or broken walking links
+    and route lines."""
     problems = []
     with closing(sqlite3.connect(bundle_path)) as db:
 
@@ -83,6 +125,19 @@ def find_bundle_problems(bundle_path: Path | str, *, today: date) -> list[str]:
             days = [today + timedelta(days=offset) for offset in range(DAYS_AHEAD)]
             if not any(db.execute(_RUNS_ON, {"day": _yyyymmdd(day), "weekday": day.weekday()}).fetchone()[0] for day in days):
                 problems.append(f"no trip runs in the {DAYS_AHEAD} days from {today.isoformat()}")
+
+        if count("SELECT COUNT(*) FROM link") == 0:
+            problems.append("the bundle has no walking links between stops")
+        with_line = count(
+            "SELECT COUNT(*) FROM trip t WHERE EXISTS (SELECT 1 FROM trip_shape x WHERE x.trip_id = t.id) "
+            "OR EXISTS (SELECT 1 FROM pattern_shape p WHERE p.pattern_id = t.pattern)"
+        )
+        if with_line * 100 < trips * MIN_LINE_PERCENT:
+            problems.append(
+                f"only {with_line} of {trips} trips ({with_line / trips:.1%}) have a route line; "
+                f"the limit is {MIN_LINE_PERCENT}% (is shapes.txt missing?)"
+            )
+        problems += _line_problems(db)
     return problems
 
 

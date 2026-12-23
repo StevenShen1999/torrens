@@ -12,7 +12,7 @@ import TorrensFixtures
         let updater = box.updater()
 
         #expect(await updater.installedBundle() == nil)
-        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2480))
+        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2892))
 
         let file = try await updater.install()
         #expect(file == box.bundleFile(9001))
@@ -168,7 +168,7 @@ import TorrensFixtures
         try Data("{ not json".utf8).write(to: box.recordURL)
 
         #expect(await updater.installedBundle() == nil)
-        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2480))
+        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2892))
         let file = try await updater.install()
         #expect(await updater.installedBundle() == file)
         #expect(try Data(contentsOf: file) == Data(contentsOf: Fixtures.miniBundle))
@@ -183,7 +183,7 @@ import TorrensFixtures
 
         #expect(await updater.installedBundle() == nil)
         #expect(await box.updater().installedBundle() == nil)
-        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2480))
+        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2892))
         #expect(try await updater.install() == file)
         #expect(try Data(contentsOf: file) == Data(contentsOf: Fixtures.miniBundle))
     }
@@ -193,7 +193,7 @@ import TorrensFixtures
         defer { box.remove() }
         let updater = box.updater()
         let file = try await updater.install()
-        try Data(repeating: 0, count: 57344).write(to: file)
+        try Data(repeating: 0, count: 73728).write(to: file)
 
         #expect(try await updater.install() == file)
         #expect(try Data(contentsOf: file) == Data(contentsOf: Fixtures.miniBundle))
@@ -211,8 +211,8 @@ enum Breakage: CaseIterable, Sendable {
     case wrongSHA256
     case wrongUncompressedBytes
     case wrongUncompressedSHA256
-    case schemaVersion2
-    case schemaVersion2WithAnotherShape
+    case schemaVersion3
+    case schemaVersion3WithAnotherShape
     case manifestNotJSON
     case manifestMissingFields
     case manifestMissing
@@ -225,7 +225,7 @@ enum Breakage: CaseIterable, Sendable {
         switch self {
         case .corruptedDownload, .truncatedDownload, .longerDownload: .checksumMismatch
         case .wrongBytes, .wrongSHA256, .wrongUncompressedBytes, .wrongUncompressedSHA256: .checksumMismatch
-        case .schemaVersion2, .schemaVersion2WithAnotherShape: .unsupportedSchema(2)
+        case .schemaVersion3, .schemaVersion3WithAnotherShape: .unsupportedSchema(3)
         case .manifestNotJSON, .manifestMissingFields, .bundleAddressNotAllowed: .badManifest
         case .manifestMissing, .bundleMissing: .download
         case .downloadNotXZ, .bundleNotSQLite: .corruptBundle
@@ -235,7 +235,7 @@ enum Breakage: CaseIterable, Sendable {
     /// Whether `check()` already fails, because the manifest itself is wrong.
     var breaksCheck: Bool {
         switch self {
-        case .schemaVersion2, .schemaVersion2WithAnotherShape, .manifestNotJSON, .manifestMissingFields, .manifestMissing: true
+        case .schemaVersion3, .schemaVersion3WithAnotherShape, .manifestNotJSON, .manifestMissingFields, .manifestMissing: true
         default: false
         }
     }
@@ -259,14 +259,14 @@ enum Breakage: CaseIterable, Sendable {
             try box.editManifest { $0.bundle.uncompressedBytes += 1 }
         case .wrongUncompressedSHA256:
             try box.editManifest { $0.bundle.uncompressedSHA256 = String(repeating: "0", count: 64) }
-        case .schemaVersion2:
-            try box.editManifest { $0.schemaVersion = 2 }
-        case .schemaVersion2WithAnotherShape:
-            try Data(#"{"schema_version": 2, "bundles": []}"#.utf8).write(to: box.manifestURL)
+        case .schemaVersion3:
+            try box.editManifest { $0.schemaVersion = 3 }
+        case .schemaVersion3WithAnotherShape:
+            try Data(#"{"schema_version": 3, "bundles": []}"#.utf8).write(to: box.manifestURL)
         case .manifestNotJSON:
             try Data("<html>Not Found</html>".utf8).write(to: box.manifestURL)
         case .manifestMissingFields:
-            try Data(#"{"schema_version": 1, "feed_version": 9002}"#.utf8).write(to: box.manifestURL)
+            try Data(#"{"schema_version": 2, "feed_version": 9002}"#.utf8).write(to: box.manifestURL)
         case .manifestMissing:
             try FileManager.default.removeItem(at: box.manifestURL)
         case .bundleMissing:
@@ -326,11 +326,11 @@ enum Breakage: CaseIterable, Sendable {
         let current = try await updater.install()
         let before = box.state()
 
-        // Published with correct checksums and a manifest that says schema 1,
+        // Published with correct checksums and a manifest that says schema 2,
         // but the file itself is in a schema this app does not read.
-        try box.publish(feedVersion: 9002, bundle: Release.bundle(schemaVersion: 2))
+        try box.publish(feedVersion: 9002, bundle: Release.bundle(schemaVersion: 3))
         let error = await #expect(throws: TorrensError.self) { try await updater.install() }
-        #expect(error == .unsupportedSchema(found: 2), "\(String(describing: error))")
+        #expect(error == .unsupportedSchema(found: 3), "\(String(describing: error))")
         #expect(box.state() == before)
 
         // The next launch still has the old timetable, and the bad release
@@ -357,9 +357,9 @@ enum Breakage: CaseIterable, Sendable {
         let box = try Sandbox()
         defer { box.remove() }
         _ = try await box.updater().install()
-        // What an app that read schema 2 would have left behind.
+        // What an app that read schema 3 would have left behind.
         var record = try JSONDecoder().decode(BundleManifest.self, from: Data(contentsOf: box.recordURL))
-        record.schemaVersion = 2
+        record.schemaVersion = 3
         try JSONEncoder().encode(record).write(to: box.recordURL)
 
         let updater = box.updater()
@@ -403,7 +403,7 @@ extension Sandbox {
         try server.serve(.fixture())
         let updater = updater(server, box)
 
-        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2480))
+        #expect(try await updater.check() == .available(feedVersion: 9001, bytes: 2892))
         let progress = ProgressLog()
         let file = try await updater.install { progress.record($0) }
         #expect(try Data(contentsOf: file) == Data(contentsOf: Fixtures.miniBundle))

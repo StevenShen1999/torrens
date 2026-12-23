@@ -34,6 +34,34 @@ import TorrensCore
         #expect(model.expiredOn == nil)
     }
 
+    @Test func aTripWhoseEndsShareNoModeShowsBoth() async throws {
+        // A bus stop to a station takes a bus and a train.
+        let mixed = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.city)
+        let back = SavedTrip(origin: PreviewTimetable.hilltop, destination: PreviewTimetable.interchange)
+        // City Station has trains and coaches; trains serve both ends.
+        let store = try await temporaryStore([mixed, back, trainTrip, busTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+
+        await model.load()
+
+        #expect(model.rows.map(\.modes) == [[.bus, .train], [.train, .bus], [.train], [.bus]])
+        // The first mode is the one a single icon would show.
+        #expect(model.rows.map(\.mode) == [.bus, .train, .train, .bus])
+        #expect(model.rows.map(\.subtitle) == ["All routes", "All routes", "All routes", "Route B1"])
+        #expect(model.rows.allSatisfy { $0.isAvailable })
+    }
+
+    @Test func anUnavailableTripKeepsItsModes() async throws {
+        let closed = Place(id: 999, name: "Old Depot", modes: .bus)
+        let store = try await temporaryStore([SavedTrip(origin: closed, destination: PreviewTimetable.city)])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+
+        await model.load()
+
+        #expect(model.rows.map(\.isAvailable) == [false])
+        #expect(model.rows.first?.modes == [.bus, .train])
+    }
+
     @Test func emptyUntilATripIsAdded() async throws {
         let store = try await temporaryStore()
         let model = TripsListModel(session: session(), store: store, now: clock.read)
@@ -74,7 +102,7 @@ import TorrensCore
         let model = TripsListModel(session: session(), store: store, now: clock.read)
         await model.load()
 
-        let saving = model.delete(at: [1])
+        let saving = model.delete(at: [1], in: model.sections[0])
         // The row goes at once; saving follows.
         #expect(model.rows.map(\.id) == [trainTrip.id, midwayTrip.id])
         await saving.value
@@ -90,7 +118,7 @@ import TorrensCore
         await model.load()
 
         // Drag the first trip to the end.
-        let saving = model.move(fromOffsets: [0], toOffset: 3)
+        let saving = model.move(fromOffsets: [0], toOffset: 3, in: model.sections[0])
         #expect(model.rows.map(\.id) == [busTrip.id, midwayTrip.id, trainTrip.id])
         await saving.value
 
@@ -127,7 +155,7 @@ import TorrensCore
         #expect(model.rows[2].subtitle == TripRow.unavailableSubtitle)
         // Still listed under its saved names, and still deletable.
         #expect(model.rows[0].trip.origin.name == "Old Depot")
-        await model.delete(at: [0]).value
+        await model.delete(at: [0], in: model.sections[0]).value
         #expect(await store.all().map(\.id) == [trainTrip.id, goneDestination.id])
     }
 
@@ -213,9 +241,130 @@ import TorrensCore
         // Make the folder read-only so the next save fails.
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
-        await model.delete(at: [0]).value
+        await model.delete(at: [0], in: model.sections[0]).value
 
         #expect(model.errorMessage != nil)
         #expect(model.rows.map(\.id) == [trainTrip.id, busTrip.id])
+    }
+
+    // MARK: Collections
+
+    @Test func withoutCollectionsTheListIsOneSection() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+
+        #expect(model.collections.isEmpty)
+        #expect(model.sections.map(\.name) == [nil])
+        #expect(model.sections[0].rows.map(\.id) == [trainTrip.id, busTrip.id])
+    }
+
+    @Test func tripsInACollectionAreListedUnderItsNameAfterTheOthers() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip, midwayTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+
+        await model.setCollection(" Work ", for: trainTrip.id).value
+        await model.setCollection("Weekend", for: midwayTrip.id).value
+
+        #expect(model.collections == ["Weekend", "Work"])
+        #expect(model.sections.map(\.name) == [nil, "Weekend", "Work"])
+        #expect(model.sections.map { $0.rows.map(\.id) } == [[busTrip.id], [midwayTrip.id], [trainTrip.id]])
+        // Rows are numbered down the list as it is shown.
+        #expect(model.sections.map(\.firstIndex) == [0, 1, 2])
+        // Saved, in the order the trips were saved in.
+        #expect(await store.all().map(\.collection) == ["Work", nil, "Weekend"])
+
+        // A fresh list reads the same.
+        let again = TripsListModel(session: session(), store: store, now: clock.read)
+        await again.load()
+        #expect(again.sections.map(\.name) == [nil, "Weekend", "Work"])
+    }
+
+    @Test func aNameInAnotherCaseIsTheSameCollection() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+
+        await model.setCollection("Work", for: trainTrip.id).value
+        await model.setCollection("work", for: busTrip.id).value
+
+        #expect(model.collections == ["Work"])
+        #expect(model.sections.map(\.name) == ["Work"])
+        #expect(await store.all().map(\.collection) == ["Work", "Work"])
+    }
+
+    @Test func aTripLeavesItsCollectionAndTheLastOneOutEndsIt() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+        await model.setCollection("Work", for: trainTrip.id).value
+        await model.setCollection("Work", for: busTrip.id).value
+
+        await model.setCollection(nil, for: trainTrip.id).value
+        #expect(model.sections.map(\.name) == [nil, "Work"])
+        await model.setCollection("   ", for: busTrip.id).value
+        #expect(model.collections.isEmpty)
+        #expect(model.sections.map(\.name) == [nil])
+        #expect(await store.all().allSatisfy { $0.collection == nil })
+    }
+
+    @Test func renamingMergingAndRemovingACollectionKeepsItsTrips() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip, midwayTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+        await model.setCollection("Work", for: trainTrip.id).value
+        await model.setCollection("Work", for: busTrip.id).value
+        await model.setCollection("Weekend", for: midwayTrip.id).value
+
+        await model.renameCollection("Work", to: "Office").value
+        #expect(model.collections == ["Office", "Weekend"])
+        // Only the case changes.
+        await model.renameCollection("Office", to: "office").value
+        #expect(model.collections == ["office", "Weekend"])
+        // Another collection's name joins the two, in that one's spelling.
+        await model.renameCollection("office", to: "weekend").value
+        #expect(model.collections == ["Weekend"])
+        #expect(await store.all().map(\.collection) == ["Weekend", "Weekend", "Weekend"])
+
+        await model.renameCollection("Weekend", to: nil).value
+        #expect(model.collections.isEmpty)
+        #expect(model.rows.map(\.id) == [trainTrip.id, busTrip.id, midwayTrip.id])
+        #expect(await store.all().map(\.id) == [trainTrip.id, busTrip.id, midwayTrip.id])
+    }
+
+    @Test func deletingAndReorderingWorkWithinASection() async throws {
+        let extra = SavedTrip(origin: PreviewTimetable.hilltop, destination: PreviewTimetable.city)
+        let store = try await temporaryStore([trainTrip, busTrip, midwayTrip, extra])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+        await model.setCollection("Work", for: busTrip.id).value
+        await model.setCollection("Work", for: extra.id).value
+
+        // Work lists the bus trip, then the extra one: swap them.
+        let work = try #require(model.sections.first { $0.name == "Work" })
+        #expect(work.rows.map(\.id) == [busTrip.id, extra.id])
+        await model.move(fromOffsets: [0], toOffset: 2, in: work).value
+        #expect(model.sections.map { $0.rows.map(\.id) } == [[trainTrip.id, midwayTrip.id], [extra.id, busTrip.id]])
+        // The other trips keep their places in the saved order.
+        #expect(await store.all().map(\.id) == [trainTrip.id, extra.id, midwayTrip.id, busTrip.id])
+
+        // Delete the first of the trips in no collection.
+        await model.delete(at: [0], in: model.sections[0]).value
+        #expect(model.sections.map { $0.rows.map(\.id) } == [[midwayTrip.id], [extra.id, busTrip.id]])
+        #expect(await store.all().map(\.id) == [extra.id, midwayTrip.id, busTrip.id])
+    }
+
+    @Test func reversingATripOnTheBoardKeepsItInItsCollection() async throws {
+        let store = try await temporaryStore([trainTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+        await model.setCollection("Work", for: trainTrip.id).value
+
+        let board = BoardModel(trip: model.rows[0].trip, timetable: PreviewTimetable(), store: store, now: clock.read)
+        await board.reverse()
+        await model.load()
+        #expect(model.rows[0].trip.origin == PreviewTimetable.hilltop)
+        #expect(model.sections.map(\.name) == ["Work"])
     }
 }

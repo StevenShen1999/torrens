@@ -31,7 +31,9 @@ jobs:
     env:
       MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/manifest.json
       # Each release's own address: it keeps working after a newer one becomes "latest".
-      BUNDLE_URL_BASE: https://github.com/${{ github.repository }}/releases/download/feed-{version}
+      # The tag carries the bundle format too, so a feed can be published again
+      # when the format changes.
+      BUNDLE_URL_BASE: https://github.com/${{ github.repository }}/releases/download/feed-{version}-v{schema}
       MAX_TRIP_DROP: ${{ inputs.max_trip_drop || '0.3' }}
     steps:
       - uses: actions/checkout@v5
@@ -63,11 +65,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.build.outputs.version }}
+          SCHEMA: ${{ steps.build.outputs.schema }}
           BUNDLE: ${{ steps.build.outputs.bundle }}
           NOTES: "Timetable data: Adelaide Metro – Department for Infrastructure and Transport, South Australia, used under a Creative Commons Attribution licence."
         run: |
-          if gh release view "feed-$VERSION" >/dev/null 2>&1; then
-            echo "feed-$VERSION is already published"
+          TAG="feed-$VERSION-v$SCHEMA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already published"
             exit 0
           fi
-          gh release create "feed-$VERSION" "$RUNNER_TEMP/dist/manifest.json" "$RUNNER_TEMP/dist/$BUNDLE" --latest --title "Timetable $VERSION" --notes "$NOTES"
+          gh release create "$TAG" "$RUNNER_TEMP/dist/manifest.json" "$RUNNER_TEMP/dist/$BUNDLE" --latest --title "Timetable $VERSION" --notes "$NOTES"

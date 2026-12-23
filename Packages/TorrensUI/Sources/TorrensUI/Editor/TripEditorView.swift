@@ -2,7 +2,8 @@ import SwiftUI
 import TorrensCore
 
 /// The sheet for adding a trip. One page that fills in from the top: pick the
-/// origin, then the destination, then (only if there are several) the routes.
+/// origin, then the destination (a place with a direct service, or any place
+/// found by searching), then the routes if several run direct.
 struct TripEditorView: View {
     @State private var model: TripEditorModel
     @FocusState private var isSearchFocused: Bool
@@ -65,16 +66,9 @@ struct TripEditorView: View {
                     isSearchFocused = true
                 }
             } else {
-                searchField(prompt: "Search stops and stations")
-                ForEach(model.originResults) { place in
-                    Button {
-                        isSearchFocused = false
-                        Task { await model.chooseOrigin(place) }
-                    } label: {
-                        PlaceRow(place: place)
-                    }
-                    .tint(.primary)
-                    .accessibilityIdentifier("editor.place.\(place.id)")
+                searchField(prompt: "Search stops and stations", identifier: "editor.search")
+                placeButtons(model.originResults) { place in
+                    Task { await model.chooseOrigin(place) }
                 }
                 if model.hasSearched && model.originResults.isEmpty && model.errorMessage == nil {
                     Text("No stops or stations match.")
@@ -87,37 +81,79 @@ struct TripEditorView: View {
     // MARK: Step 2
 
     @ViewBuilder private var destinationSection: some View {
-        Section("To") {
+        Section {
             if let destination = model.destination {
                 ChosenPlaceRow(place: destination, changeIdentifier: "editor.changeDestination") {
                     model.clearDestination()
                 }
-            } else if model.isLoading {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-            } else if model.destinations.isEmpty {
-                if model.errorMessage == nil {
-                    Text("No direct services leave from here.")
-                        .foregroundStyle(.secondary)
+                if model.needsChange {
+                    noteRow("No direct service runs between these stops. This trip will show journeys with a change.")
+                        .accessibilityIdentifier("editor.needsChange")
                 }
             } else {
-                searchField(prompt: "Filter destinations")
-                ForEach(model.filteredDestinations) { place in
-                    Button {
-                        isSearchFocused = false
+                searchField(prompt: "Search all stops and stations", identifier: "editor.destinationSearch")
+                if model.isSearchingDestinations {
+                    placeButtons(model.destinationResults) { place in
                         Task { await model.chooseDestination(place) }
-                    } label: {
-                        PlaceRow(place: place)
                     }
-                    .tint(.primary)
-                    .accessibilityIdentifier("editor.place.\(place.id)")
+                    if model.hasSearched && model.destinationResults.isEmpty && model.errorMessage == nil {
+                        Text("No stops or stations match.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if model.filteredDestinations.isEmpty {
-                    Text("No destinations match.")
-                        .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("To")
+        }
+        // With nothing typed, the places one vehicle reaches from the origin.
+        if model.destination == nil && !model.isSearchingDestinations {
+            Section {
+                if model.isLoading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                } else if model.destinations.isEmpty {
+                    if model.errorMessage == nil {
+                        Text("No direct services leave from here. Search for a stop or station to plan a journey with a change.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    placeButtons(model.destinations) { place in
+                        Task { await model.chooseDestination(place) }
+                    }
+                }
+            } header: {
+                Text("Direct from here")
+            } footer: {
+                if !model.destinations.isEmpty {
+                    Text("Search to choose anywhere else. The trip will then show journeys with a change.")
                 }
             }
         }
+    }
+
+    private func placeButtons(_ places: [Place], choose: @escaping (Place) -> Void) -> some View {
+        ForEach(places) { place in
+            Button {
+                isSearchFocused = false
+                choose(place)
+            } label: {
+                PlaceRow(place: place)
+            }
+            .tint(.primary)
+            .accessibilityIdentifier("editor.place.\(place.id)")
+        }
+    }
+
+    /// A line of explanation inside a section.
+    private func noteRow(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(.change)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(text)
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
     }
 
     // MARK: Step 3
@@ -157,7 +193,7 @@ struct TripEditorView: View {
         } header: {
             Text("Routes")
         } footer: {
-            Text("Choose routes to show only those on this trip's departures.")
+            Text("“All routes” also shows journeys with a change. Choose routes to show only their direct services.")
         }
     }
 
@@ -172,7 +208,7 @@ struct TripEditorView: View {
 
     // MARK: Search field
 
-    private func searchField(prompt: String) -> some View {
+    private func searchField(prompt: String, identifier: String) -> some View {
         HStack(spacing: 8) {
             Image(.search)
                 .foregroundStyle(.secondary)
@@ -182,7 +218,7 @@ struct TripEditorView: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.words)
                 .submitLabel(.search)
-                .accessibilityIdentifier("editor.search")
+                .accessibilityIdentifier(identifier)
             if !model.searchText.isEmpty {
                 Button {
                     model.updateSearchText("")

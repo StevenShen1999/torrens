@@ -6,7 +6,7 @@ stop_id,stop_code,stop_name,stop_desc,stop_lat,stop_lon,zone_id,stop_url,locatio
 501,,Hilltop Station,,-34.9800,138.6100,,,1,,,
 203,10203,Hilltop Station,"3 Up St, Hilltop",-34.9801,138.6101,,,,501,,
 204,10204,Hilltop Station,"4 Down St, Hilltop",-34.9799,138.6099,,,,501,,
-301,10301,Stop 1 King St - North side,"10 King St, City",-34.9250,138.5990,,,,,,
+301,10301,Stop 1 King St - North side,"10 King St, City",-34.9241,138.5984,,,,,,
 302,10302,Stop 2 King St - North side,"80 King St, City",-34.9300,138.6010,,,,,,
 303,10303,Stop 3 Queen St - East side,"5 Queen St, Midway",-34.9450,138.6030,,,,,,
 304,10304,Stop 4 Queen St - East side,"90 Queen St, Midway",-34.9600,138.6060,,,,,,

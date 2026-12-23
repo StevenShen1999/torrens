@@ -25,17 +25,18 @@ enum TimeText {
     }
 
     /// How long until `departure`: "Now" under a minute (or already gone),
-    /// whole minutes rounded down up to two hours ("3 min", "1 h 5 min"), and
-    /// the clock time once it is more than two hours away.
+    /// whole minutes rounded down up to two hours ("in 3 min", "in 1 h 5 min"),
+    /// and the clock time once it is more than two hours away. The "in" says
+    /// it counts down to leaving, beside a journey's length in the same units.
     static func countdown(to departure: Date, now: Date, locale: Locale = .current) -> String {
         let seconds = departure.timeIntervalSince(now)
         if seconds < 60 { return "Now" }
         if seconds > 2 * 3600 { return clock(departure, locale: locale) }
         let minutes = Int(seconds / 60)
-        if minutes < 60 { return "\(minutes) min" }
+        if minutes < 60 { return "in \(minutes) min" }
         let hours = minutes / 60
         let rest = minutes % 60
-        return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
+        return rest == 0 ? "in \(hours) h" : "in \(hours) h \(rest) min"
     }
 
     /// The countdown as VoiceOver should say it: "now", "in 3 minutes",
@@ -65,6 +66,42 @@ enum TimeText {
         if day == AdelaideCalendar.adding(days: 1, to: today) { return "Tomorrow" }
         if day <= AdelaideCalendar.adding(days: 6, to: today) { return departure.formatted(style(locale).weekday(.wide)) }
         return weekdayAndDay(departure, locale: locale)
+    }
+
+    /// A length of time in whole minutes: "3 min", "1 h", "1 h 5 min", and
+    /// "under 1 min" when it rounds to nothing. Waits round down, so nobody
+    /// is promised time they do not have; walks and whole journeys round up.
+    static func duration(_ seconds: TimeInterval, rounding rule: FloatingPointRoundingRule = .down) -> String {
+        let minutes = wholeMinutes(seconds, rounding: rule)
+        if minutes == 0 { return "under 1 min" }
+        if minutes < 60 { return "\(minutes) min" }
+        let rest = minutes % 60
+        return rest == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(rest) min"
+    }
+
+    /// The seconds between two times as their clocks show them, each cut to
+    /// its minute: 10:15 to 10:35 is twenty minutes, whatever the seconds.
+    /// For a length shown beside the two clock times it is the length of.
+    static func secondsShown(from start: Date, to end: Date) -> TimeInterval {
+        func minute(_ date: Date) -> TimeInterval { (date.timeIntervalSinceReferenceDate / 60).rounded(.down) * 60 }
+        return max(minute(end) - minute(start), 0)
+    }
+
+    /// The duration as VoiceOver should say it: "3 minutes", "1 hour 5
+    /// minutes", "under 1 minute".
+    static func spokenDuration(_ seconds: TimeInterval, rounding rule: FloatingPointRoundingRule = .down) -> String {
+        let minutes = wholeMinutes(seconds, rounding: rule)
+        if minutes == 0 { return "under 1 minute" }
+        let hours = minutes / 60
+        let rest = minutes % 60
+        var parts: [String] = []
+        if hours > 0 { parts.append(hours == 1 ? "1 hour" : "\(hours) hours") }
+        if rest > 0 { parts.append(rest == 1 ? "1 minute" : "\(rest) minutes") }
+        return parts.joined(separator: " ")
+    }
+
+    private static func wholeMinutes(_ seconds: TimeInterval, rounding rule: FloatingPointRoundingRule) -> Int {
+        Int((max(seconds, 0) / 60).rounded(rule))
     }
 
     /// A download size, e.g. "2.4 MB".

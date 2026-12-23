@@ -27,18 +27,22 @@ def compress(data: bytes) -> bytes:
     return lzma.compress(data, format=lzma.FORMAT_XZ)
 
 
-def bundle_url(feed_version: int, url_base: str | None = None) -> str:
+def bundle_url(feed_version: int, url_base: str | None = None, schema_version: int | None = None) -> str:
     """Where the app downloads the bundle from.
 
     Without url_base it is the bare file name, which the app resolves against
     the manifest's own URL. With one, it is url_base + "/" + file name, and
-    "{version}" in url_base becomes the feed version: a release's own address
-    keeps working after a newer release takes over "latest".
+    "{version}" and "{schema}" in url_base become the feed version and the
+    bundle's schema version: a release's own address keeps working after a
+    newer release takes over "latest".
     """
     name = bundle_file_name(feed_version)
     if not url_base:
         return name
-    return url_base.replace("{version}", str(feed_version)).rstrip("/") + "/" + name
+    base = url_base.replace("{version}", str(feed_version))
+    if schema_version is not None:
+        base = base.replace("{schema}", str(schema_version))
+    return base.rstrip("/") + "/" + name
 
 
 def build_manifest(stats: CompileStats, bundle: bytes, compressed: bytes, generated_at: datetime, url_base: str | None = None) -> dict:
@@ -53,7 +57,7 @@ def build_manifest(stats: CompileStats, bundle: bytes, compressed: bytes, genera
         "valid_to": iso_date(stats.feed_end),
         "generated_at": generated_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "bundle": {
-            "url": bundle_url(stats.feed_version, url_base),
+            "url": bundle_url(stats.feed_version, url_base, stats.schema_version),
             "bytes": len(compressed),
             "sha256": hashlib.sha256(compressed).hexdigest(),
             "uncompressed_bytes": len(bundle),
@@ -66,6 +70,9 @@ def build_manifest(stats: CompileStats, bundle: bytes, compressed: bytes, genera
             "routes": stats.routes,
             "patterns": stats.patterns,
             "timings": stats.timings,
+            "links": stats.links,
+            "shapes": stats.shapes,
+            "trips_with_line": stats.trips_with_line,
         },
     }
 

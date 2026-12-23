@@ -58,6 +58,7 @@ struct DepartureRequest: Equatable {
 actor CallLog {
     private(set) var searches: [String] = []
     private(set) var departureRequests: [DepartureRequest] = []
+    private(set) var journeyRequests: [JourneyRequest] = []
 
     func record(search text: String) {
         searches.append(text)
@@ -66,6 +67,16 @@ actor CallLog {
     func record(_ request: DepartureRequest) {
         departureRequests.append(request)
     }
+
+    func record(_ request: JourneyRequest) {
+        journeyRequests.append(request)
+    }
+}
+
+struct JourneyRequest: Equatable {
+    var options: JourneyOptions
+    var after: Date
+    var limit: Int
 }
 
 /// `PreviewTimetable` with the parts a test needs to control replaced, and a
@@ -80,6 +91,12 @@ struct FakeTimetable: TimetableQuerying {
     var departureList: [Departure]?
     /// Returned for every trip when set.
     var callList: [StopCall]?
+    /// Served (filtered by time) instead of the preview's journeys.
+    var journeyList: [Journey]?
+    /// Returned for every leg when set.
+    var pathPoints: [Coordinate]?
+    /// Holds journey searches back while it is closed.
+    var journeyGate: SearchGate?
     let log = CallLog()
 
     func info() async throws -> TimetableInfo {
@@ -117,6 +134,96 @@ struct FakeTimetable: TimetableQuerying {
     func calls(tripID: Int, serviceDate: ServiceDate) async throws -> [StopCall] {
         if let callList { return callList }
         return try await base.calls(tripID: tripID, serviceDate: serviceDate)
+    }
+
+    func journeys(from origin: Place, to destination: Place, options: JourneyOptions, after: Date, limit: Int) async throws -> [Journey] {
+        await log.record(JourneyRequest(options: options, after: after, limit: limit))
+        await journeyGate?.pass()
+        guard let journeyList else {
+            return try await base.journeys(from: origin, to: destination, options: options, after: after, limit: limit)
+        }
+        return Array(journeyList.filter { $0.departure >= after }.prefix(limit))
+    }
+
+    func path(tripID: Int, serviceDate: ServiceDate, from boardSequence: Int, to alightSequence: Int) async throws -> [Coordinate] {
+        if let pathPoints { return pathPoints }
+        return try await base.path(tripID: tripID, serviceDate: serviceDate, from: boardSequence, to: alightSequence)
+    }
+
+    func coordinates(ofStops ids: [Int]) async throws -> [Int: Coordinate] {
+        try await base.coordinates(ofStops: ids)
+    }
+}
+
+/// What a `FakeLive` was asked for.
+actor LiveLog {
+    private(set) var predictionRequests: [[Int]] = []
+    private(set) var vehicleRequests: [AlertScope] = []
+    private(set) var alertRequests: [AlertScope] = []
+
+    func record(predictions tripIDs: [Int]) {
+        predictionRequests.append(tripIDs)
+    }
+
+    func record(vehicles scope: AlertScope) {
+        vehicleRequests.append(scope)
+    }
+
+    func record(alerts scope: AlertScope) {
+        alertRequests.append(scope)
+    }
+}
+
+/// Live data a test scripts, with a record of what was asked.
+struct FakeLive: LiveQuerying {
+    /// Stop times by trip id; trips not listed have no live data.
+    var predictionsByTrip: [Int: [LiveStopTime]] = [:]
+    var vehicleList: [LiveVehicle] = []
+    /// Returned whatever is asked for.
+    var alertList: [LiveAlert] = []
+    var asOf = adelaide(2027, 1, 5, 10, 0)
+    /// When set, every call throws this error.
+    var failure: LiveError?
+    let log = LiveLog()
+
+    func predictions(feedVersion: Int, tripIDs: [Int]) async throws -> LivePredictions {
+        await log.record(predictions: tripIDs)
+        if let failure { throw failure }
+        return LivePredictions(asOf: asOf, trips: predictionsByTrip.filter { tripIDs.contains($0.key) })
+    }
+
+    func vehicles(feedVersion: Int, tripIDs: [Int], routeIDs: [String]) async throws -> LiveVehicles {
+        await log.record(vehicles: AlertScope(routeIDs: routeIDs, tripIDs: tripIDs))
+        if let failure { throw failure }
+        return LiveVehicles(asOf: asOf, vehicles: vehicleList)
+    }
+
+    func alerts(routeIDs: [String], stopIDs: [Int], tripIDs: [Int]) async throws -> LiveAlerts {
+        await log.record(alerts: AlertScope(routeIDs: routeIDs, stopIDs: stopIDs, tripIDs: tripIDs))
+        if let failure { throw failure }
+        return LiveAlerts(asOf: asOf, alerts: alertList)
+    }
+}
+
+/// Holds searches back until it is opened, so a test can look at a model
+/// while it waits for its timetable.
+actor SearchGate {
+    private var isClosed = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// How many searches are waiting.
+    var waiting: Int { waiters.count }
+
+    func close() { isClosed = true }
+
+    func open() {
+        isClosed = false
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+
+    func pass() async {
+        guard isClosed else { return }
+        await withCheckedContinuation { waiters.append($0) }
     }
 }
 

@@ -76,3 +76,39 @@ enum RouteColors {
         return color.contrast(with: background) >= minimumContrast ? color : nil
     }
 }
+
+/// The colours of a ride's line on the map: the line itself and the edge
+/// drawn around it.
+struct MapLinePalette: Hashable, Sendable {
+    var line: RGB
+    var casing: RGB
+}
+
+extension RouteColors {
+    /// Roughly what Apple's standard map tiles look like away from roads,
+    /// parks and water.
+    static let lightMapTile = RGB(red: 0.96, green: 0.95, blue: 0.93)
+    static let darkMapTile = RGB(red: 0.13, green: 0.14, blue: 0.16)
+
+    private static let darkCasing = RGB(red: 0.1, green: 0.1, blue: 0.12)
+
+    /// How to draw a ride on map tiles. The line keeps the route's own colour,
+    /// so it matches the badge. The edge around it normally blends with the
+    /// tiles and only separates the line from roads; when the colour itself
+    /// would be lost on the tiles (dark blue at night, yellow by day) the edge
+    /// takes the opposite tone, so the line still reads. A route without a
+    /// valid colour is drawn in blue.
+    static func mapLine(colorHex: String?, onDarkMap: Bool) -> MapLinePalette {
+        let fallback = onDarkMap ? RGB(red: 0.35, green: 0.68, blue: 1) : RGB(red: 0, green: 0.38, blue: 0.85)
+        let line = RGB(hex: colorHex) ?? fallback
+        let shows = line.contrast(with: onDarkMap ? darkMapTile : lightMapTile) >= minimumContrast
+        let blending = onDarkMap ? darkCasing : RGB.white
+        let opposite = onDarkMap ? RGB.white : darkCasing
+        return MapLinePalette(line: line, casing: shows ? blending : opposite)
+    }
+
+    /// The colour of a walk's dotted line on map tiles.
+    static func mapWalk(onDarkMap: Bool) -> RGB {
+        onDarkMap ? RGB(red: 0.88, green: 0.88, blue: 0.9) : RGB(red: 0.25, green: 0.25, blue: 0.28)
+    }
+}

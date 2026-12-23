@@ -5,6 +5,11 @@ import TorrensCore
 struct TripsListView: View {
     @State private var model: TripsListModel
     @State private var isAddingTrip = false
+    /// The trip whose collection is being chosen from the swipe action.
+    @State private var choosingFor: TripRow?
+    /// What the name being typed is for.
+    @State private var naming: Naming?
+    @State private var nameText = ""
     private let session: TimetableSession
     private let store: SavedTripStore
     private let now: @Sendable () -> Date
@@ -19,14 +24,45 @@ struct TripsListView: View {
     var body: some View {
         List {
             notices
-            Section {
-                ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, row in
-                    tripRow(row)
-                        .accessibilityIdentifier("trips.row.\(index)")
+            ForEach(model.sections) { section in
+                Section {
+                    ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
+                        tripRow(row)
+                            .accessibilityIdentifier("trips.row.\(section.firstIndex + index)")
+                            .contextMenu { collectionChoices(for: row) }
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    choosingFor = row
+                                } label: {
+                                    Label("Collection", systemImage: Symbol.collection.rawValue)
+                                }
+                                .tint(.indigo)
+                            }
+                    }
+                    .onDelete { model.delete(at: $0, in: section) }
+                    .onMove { model.move(fromOffsets: $0, toOffset: $1, in: section) }
+                } header: {
+                    if let name = section.name {
+                        collectionHeader(name)
+                    }
                 }
-                .onDelete { model.delete(at: $0) }
-                .onMove { model.move(fromOffsets: $0, toOffset: $1) }
             }
+        }
+        .confirmationDialog("Move to a collection", isPresented: isChoosing, titleVisibility: .visible, presenting: choosingFor) { row in
+            collectionChoices(for: row)
+        }
+        .alert(naming?.title ?? "", isPresented: isNaming, presenting: naming) { naming in
+            TextField("Name", text: $nameText)
+                .accessibilityIdentifier("trips.collection.name")
+            Button("Cancel", role: .cancel) {}
+            Button(naming.actionTitle) {
+                switch naming {
+                case .new(let tripID): model.setCollection(nameText, for: tripID)
+                case .rename(let name): model.renameCollection(name, to: nameText)
+                }
+            }
+        } message: { naming in
+            Text(naming.message)
         }
         .overlay {
             if model.hasLoaded && model.rows.isEmpty { emptyState }
@@ -77,6 +113,119 @@ struct TripsListView: View {
         } set: { isShown in
             if !isShown { model.errorMessage = nil }
         }
+    }
+
+    // MARK: Collections
+
+    /// What a name is being typed for.
+    private enum Naming: Identifiable {
+        /// A new collection, for this trip to go into.
+        case new(tripID: UUID)
+        case rename(String)
+
+        var id: String {
+            switch self {
+            case .new(let tripID): "new.\(tripID)"
+            case .rename(let name): "rename.\(name)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .new: "New collection"
+            case .rename: "Rename collection"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .new: "Trips in a collection are listed together under its name."
+            case .rename: "Using another collection's name joins the two."
+            }
+        }
+
+        var actionTitle: String {
+            switch self {
+            case .new: "Create"
+            case .rename: "Rename"
+            }
+        }
+    }
+
+    private var isChoosing: Binding<Bool> {
+        Binding {
+            choosingFor != nil
+        } set: { isShown in
+            if !isShown { choosingFor = nil }
+        }
+    }
+
+    private var isNaming: Binding<Bool> {
+        Binding {
+            naming != nil
+        } set: { isShown in
+            if !isShown { naming = nil }
+        }
+    }
+
+    /// Where a trip can go: each collection, a new one, or out of the one
+    /// it is in. Used by the row's menu and by its swipe action.
+    @ViewBuilder
+    private func collectionChoices(for row: TripRow) -> some View {
+        ForEach(model.collections, id: \.self) { name in
+            if name != row.trip.collection {
+                Button {
+                    model.setCollection(name, for: row.id)
+                } label: {
+                    Label("Move to \(name)", systemImage: Symbol.collection.rawValue)
+                }
+            }
+        }
+        Button {
+            nameText = ""
+            naming = .new(tripID: row.id)
+        } label: {
+            Label("New collection…", systemImage: Symbol.newCollection.rawValue)
+        }
+        .accessibilityIdentifier("trips.collection.new")
+        if let current = row.trip.collection {
+            Button {
+                model.setCollection(nil, for: row.id)
+            } label: {
+                Label("Remove from \(current)", systemImage: Symbol.leaveCollection.rawValue)
+            }
+        }
+    }
+
+    /// A collection's name over its trips, with a menu to rename it or to
+    /// let its trips go.
+    private func collectionHeader(_ name: String) -> some View {
+        HStack {
+            Text(name)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            Menu {
+                Button {
+                    nameText = name
+                    naming = .rename(name)
+                } label: {
+                    Label("Rename…", systemImage: Symbol.rename.rawValue)
+                }
+                Button(role: .destructive) {
+                    model.renameCollection(name, to: nil)
+                } label: {
+                    Label("Remove collection, keep trips", systemImage: Symbol.leaveCollection.rawValue)
+                }
+            } label: {
+                Image(.more)
+                    .font(.body)
+            }
+            .accessibilityLabel("\(name) collection options")
+        }
+        .textCase(nil)
+        .accessibilityIdentifier("trips.collection.\(name)")
     }
 
     @ViewBuilder
@@ -143,10 +292,11 @@ struct TripsListView: View {
 /// A saved trip: origin over destination, with its routes underneath.
 private struct TripRowView: View {
     let row: TripRow
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         AdaptiveStack {
-            ModeIcon(mode: row.mode)
+            icons
                 .foregroundStyle(row.isAvailable ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.trip.origin.name)
@@ -161,7 +311,23 @@ private struct TripRowView: View {
         .padding(.vertical, 2)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(row.trip.origin.name) to \(row.trip.destination.name)")
-        .accessibilityValue("\(row.mode.label), \(row.subtitle)")
+        .accessibilityValue("\(TripText.modesLabel(row.modes)), \(row.subtitle)")
+    }
+
+    /// One icon, or two when the ends share no mode: the origin's above the
+    /// destination's, beside their names. At accessibility sizes the icons
+    /// sit above the text, so they go side by side.
+    @ViewBuilder private var icons: some View {
+        if row.modes.count > 1 {
+            let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 6))
+            layout {
+                ForEach(row.modes, id: \.self) { mode in
+                    ModeIcon(mode: mode)
+                }
+            }
+        } else {
+            ModeIcon(mode: row.mode)
+        }
     }
 }
 

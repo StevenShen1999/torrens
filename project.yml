@@ -19,10 +19,18 @@ settings:
     # Where the app looks for the newest timetable: the latest release of the
     # repository that runs .github/workflows/timetable.yml.
     TORRENS_MANIFEST_URL: "https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json"
+    # The live-data backend (see backend/README.md): its address without a
+    # path. Empty here on purpose: this repository is public and the address
+    # is not. Set it in Local.xcconfig; without it the app is timetable only.
+    TORRENS_LIVE_URL: ""
 targets:
   Torrens:
     type: application
     platform: iOS
+    # Pulls in Local.xcconfig when it exists (see README.md).
+    configFiles:
+      Debug: Torrens.xcconfig
+      Release: Torrens.xcconfig
     sources:
       - App
     dependencies:
@@ -32,6 +40,8 @@ targets:
         product: TorrensTimetable
       - package: TorrensKit
         product: TorrensUpdate
+      - package: TorrensKit
+        product: TorrensLive
       - package: TorrensUI
         product: TorrensUI
     info:
@@ -44,6 +54,8 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         TorrensManifestURL: $(TORRENS_MANIFEST_URL)
+        TorrensLiveURL: $(TORRENS_LIVE_URL)
+        NSLocationWhenInUseUsageDescription: Torrens shows where you are on the map, next to your route. Your location stays on this device.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.torrens.Torrens

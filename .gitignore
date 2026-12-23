@@ -2,6 +2,8 @@
 # Xcode / XcodeGen (the project is generated from project.yml)
 *.xcodeproj
 App/Info.plist
+# Settings that must not be public, such as the backend address
+Local.xcconfig
 DerivedData/
 xcuserdata/
 *.xcresult

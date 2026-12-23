@@ -34,7 +34,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(
             self.manifest,
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "feed_version": 9001,
                 "valid_from": "2027-01-04",
                 "valid_to": "2027-04-30",
@@ -46,7 +46,16 @@ class ManifestTests(unittest.TestCase):
                     "uncompressed_bytes": len(self.bundle),
                     "uncompressed_sha256": hashlib.sha256(self.bundle).hexdigest(),
                 },
-                "stats": {"trips": 15, "stops": 14, "routes": 4, "patterns": 5, "timings": 6},
+                "stats": {
+                    "trips": 15,
+                    "stops": 14,
+                    "routes": 4,
+                    "patterns": 5,
+                    "timings": 6,
+                    "links": 8,
+                    "shapes": 5,
+                    "trips_with_line": 14,
+                },
             },
         )
 

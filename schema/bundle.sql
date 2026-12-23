@@ -1,4 +1,4 @@
--- Torrens timetable bundle, schema version 1.
+-- Torrens timetable bundle, schema version 2.
 --
 -- The single source of truth for the on-device timetable database. The pipeline
 -- (pipeline/torrens_pipeline/compile.py) executes this file to create a bundle;
@@ -133,4 +133,28 @@ CREATE TABLE trip (
 );
 CREATE INDEX trip_pattern ON trip (pattern, service);
 
-INSERT INTO meta VALUES ('schema_version', '1');
+-- Walking links, both directions, between served stops within 400 m and
+-- between the platforms of a station.
+--   A served stop is one that appears in pattern_stop, so never a station.
+--   metres  Straight-line distance, rounded down. Platforms of one station are
+--           linked whatever their distance.
+CREATE TABLE link (from_stop INTEGER, to_stop INTEGER, metres INTEGER,
+                   PRIMARY KEY (from_stop, to_stop)) WITHOUT ROWID;
+
+-- The line a vehicle follows, for drawing a ride on the map. One row per
+-- distinct line; id is bundle-local.
+-- points: zigzag varints, (lat, lon) deltas in 1e-5 degrees, first pair from (0, 0).
+-- stops:  unsigned varints, one per pattern_stop row in seq order: the index
+--         into points of seq 0, then the increase to each next seq.
+-- So the line between seq i and seq j is points[stops[i] ... stops[j]], both
+-- ends included. A line can start before its first stop and run on past its
+-- last, and two stops can share an index.
+CREATE TABLE shape (id INTEGER PRIMARY KEY, points BLOB NOT NULL, stops BLOB NOT NULL);
+-- The line most trips of a pattern follow. A pattern with no row has no line:
+-- the app joins its stops with straight lines.
+CREATE TABLE pattern_shape (pattern_id INTEGER PRIMARY KEY, shape_id INTEGER NOT NULL);
+-- Only trips whose line is not their pattern's default.
+-- The line of a trip is COALESCE(trip_shape.shape_id, pattern_shape.shape_id).
+CREATE TABLE trip_shape (trip_id INTEGER PRIMARY KEY, shape_id INTEGER NOT NULL);
+
+INSERT INTO meta VALUES ('schema_version', '2');

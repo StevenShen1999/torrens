@@ -40,8 +40,16 @@ import TorrensCore
             tripID: 1002, serviceDate: day(20270104), route: Mini.hill, headsign: "Hilltop",
             departure: departure, arrival: departure.addingTimeInterval(20 * 60),
             boardStop: StopRef(id: 100, name: "City Station", detail: "1 North Tce, City", code: 10100),
-            alightStop: StopRef(id: 203, name: "Hilltop Station", detail: "3 Up St, Hilltop", code: 10203))
+            alightStop: StopRef(id: 203, name: "Hilltop Station", detail: "3 Up St, Hilltop", code: 10203),
+            boardSequence: 0, alightSequence: 2)
         #expect(found == [expected])
+    }
+
+    @Test func departureCarriesItsStopSequences() async throws {
+        // Midway is the middle stop of City, Midway, Hilltop.
+        let found = try await timetable.departures(from: Mini.midway, to: Mini.hilltop, routes: nil, after: adelaide(20270104, 7, 0), limit: 1)
+        #expect(found.map(\.boardSequence) == [1])
+        #expect(found.map(\.alightSequence) == [2])
     }
 
     @Test func stationBoardsAtThePlatformForTheDirection() async throws {

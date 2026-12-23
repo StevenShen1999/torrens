@@ -16,13 +16,13 @@ import TorrensFixtures
 
     @Test func infoDescribesTheBundle() async throws {
         let info = try await Mini.timetable().info()
-        #expect(info == TimetableInfo(feedVersion: 9001, validFrom: day(20270104), validTo: day(20270430), schemaVersion: 1))
+        #expect(info == TimetableInfo(feedVersion: 9001, validFrom: day(20270104), validTo: day(20270430), schemaVersion: 2))
         #expect(info.schemaVersion == BundleSchema.supportedVersion)
     }
 
     @Test func otherSchemaVersionIsRefused() async throws {
-        try await withChangedBundle("UPDATE meta SET value = '2' WHERE key = 'schema_version'") { url in
-            #expect(throws: TorrensError.unsupportedSchema(found: 2)) { _ = try SQLiteTimetable(url: url) }
+        try await withChangedBundle("UPDATE meta SET value = '3' WHERE key = 'schema_version'") { url in
+            #expect(throws: TorrensError.unsupportedSchema(found: 3)) { _ = try SQLiteTimetable(url: url) }
         }
     }
 

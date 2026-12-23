@@ -3,7 +3,8 @@
 The bundle layout and the meaning of every column are defined in
 schema/bundle.sql, which this module executes verbatim. Trips are deduplicated
 into shared stop patterns and timings, which takes Adelaide's 1.8M stop-times
-down to a database of under 10 MB.
+down to a database of under 10 MB. Walking links between stops (links.py) and
+the line each trip follows (shapes.py) add about 2 MB.
 """
 
 from __future__ import annotations
@@ -15,8 +16,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from .links import build_links
+from .shapes import build_lines, read_shapes
+
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schema" / "bundle.sql"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 MODE_TRAM, MODE_TRAIN, MODE_BUS, MODE_FERRY, MODE_COACH, MODE_SCHOOL_BUS = 1, 2, 4, 8, 16, 32
 
@@ -35,6 +39,9 @@ class CompileStats:
     trips: int
     patterns: int
     timings: int
+    links: int  # rows of the link table: two for each pair of stops
+    shapes: int  # distinct route lines
+    trips_with_line: int  # trips the app can draw along a line rather than straight between stops
     bundle_bytes: int
 
 
@@ -146,7 +153,7 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         )
 
     # Group stop_times by trip. Indexed access keeps 1.8M rows fast.
-    per_trip: dict[str, list[tuple[int, int, int, int, int]]] = defaultdict(list)
+    per_trip: dict[str, list[tuple[int, int, int, int, int, str]]] = defaultdict(list)
     with open(gtfs_dir / "stop_times.txt", newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
         header = next(reader)
@@ -154,6 +161,7 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         i_trip, i_arr, i_dep = col["trip_id"], col["arrival_time"], col["departure_time"]
         i_stop, i_seq = col["stop_id"], col["stop_sequence"]
         i_pickup, i_drop = col.get("pickup_type"), col.get("drop_off_type")
+        i_dist = col.get("shape_dist_traveled")
         for line_number, row in enumerate(reader, start=2):
             if not row:
                 continue  # a blank line, usually the last one
@@ -161,8 +169,9 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
                 raise ValueError(f"stop_times.txt line {line_number}: missing arrival or departure time")
             pickup = int(row[i_pickup] or 0) if i_pickup is not None else 0
             drop = int(row[i_drop] or 0) if i_drop is not None else 0
+            dist = row[i_dist] if i_dist is not None else ""  # kept as text: shapes.py parses it once for each line, not each trip
             per_trip[row[i_trip]].append(
-                (int(row[i_seq]), int(row[i_stop]), parse_time(row[i_arr]), parse_time(row[i_dep]), pickup | (drop << 2))
+                (int(row[i_seq]), int(row[i_stop]), parse_time(row[i_arr]), parse_time(row[i_dep]), pickup | (drop << 2), dist)
             )
 
     patterns: dict[tuple, int] = {}
@@ -170,6 +179,7 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
     headsigns: dict[str, int] = {}
     pattern_bits: dict[int, int] = defaultdict(int)
     trip_rows = []
+    trip_lines = []  # (trip id, pattern id, GTFS shape_id, each stop's shape_dist_traveled)
     for row in _rows(gtfs_dir, "trips.txt"):
         stop_times = sorted(per_trip.get(row["trip_id"], ()))
         if not stop_times:
@@ -177,9 +187,9 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         if any(a[0] == b[0] for a, b in zip(stop_times, stop_times[1:])):
             raise ValueError(f"trip {row['trip_id']} repeats a stop_sequence, so the order of its stops is unknown")
         start = stop_times[0][3]
-        pattern_key = tuple((stop_id, flags) for _, stop_id, _, _, flags in stop_times)
+        pattern_key = tuple((stop_id, flags) for _, stop_id, _, _, flags, _ in stop_times)
         pattern_id = patterns.setdefault(pattern_key, len(patterns) + 1)
-        timing_key = (pattern_id, tuple((arr - start, dep - start) for _, _, arr, dep, _ in stop_times))
+        timing_key = (pattern_id, tuple((arr - start, dep - start) for _, _, arr, dep, _, _ in stop_times))
         timing_id = timings.setdefault(timing_key, len(timings) + 1)
         headsign_id = headsigns.setdefault(row.get("trip_headsign") or "", len(headsigns) + 1)
         route_id = route_ids[row["route_id"]]
@@ -188,6 +198,7 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
             (int(row["trip_id"]), route_id, int(row["service_id"]), pattern_id, timing_id, start, headsign_id,
              int(row.get("direction_id") or 0))
         )
+        trip_lines.append((int(row["trip_id"]), pattern_id, row.get("shape_id") or "", tuple(call[5] for call in stop_times)))
 
     db.executemany("INSERT INTO trip VALUES (?, ?, ?, ?, ?, ?, ?, ?)", trip_rows)
     db.executemany("INSERT INTO headsign VALUES (?, ?)", ((number, text) for text, number in headsigns.items()))
@@ -235,6 +246,19 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         ),
     )
 
+    # Walking links and route lines both need to know where the stops are.
+    positions = {int(row["stop_id"]): (float(row["stop_lat"]), float(row["stop_lon"])) for row in stop_rows}
+    parents = {int(row["stop_id"]): int(row["parent_station"]) for row in stop_rows if row.get("parent_station")}
+    pattern_stops = {pattern_id: [stop_id for stop_id, _ in pattern_key] for pattern_key, pattern_id in patterns.items()}
+    served = {stop_id for stops in pattern_stops.values() for stop_id in stops}
+    link_rows = build_links(positions, served, parents)
+    db.executemany("INSERT INTO link VALUES (?, ?, ?)", link_rows)
+
+    lines = build_lines(read_shapes(gtfs_dir / "shapes.txt"), positions, pattern_stops, trip_lines)
+    db.executemany("INSERT INTO shape VALUES (?, ?, ?)", lines.shapes)
+    db.executemany("INSERT INTO pattern_shape VALUES (?, ?)", lines.pattern_shape)
+    db.executemany("INSERT INTO trip_shape VALUES (?, ?)", lines.trip_shape)
+
     return {
         "schema_version": SCHEMA_VERSION,
         "feed_version": feed_version,
@@ -246,6 +270,9 @@ def _build(db: sqlite3.Connection, gtfs_dir: Path) -> dict:
         "trips": len(trip_rows),
         "patterns": len(patterns),
         "timings": len(timings),
+        "links": len(link_rows),
+        "shapes": len(lines.shapes),
+        "trips_with_line": lines.trips_with_line,
     }
 
 

@@ -99,28 +99,172 @@ import TorrensCore
         #expect(model.searchText.isEmpty)
         // Sorted by name, never the origin itself.
         #expect(model.destinations == [PreviewTimetable.hilltop, PreviewTimetable.midway])
-        #expect(model.filteredDestinations == model.destinations)
+        // With nothing typed the list is the places with a direct service.
+        #expect(!model.isSearchingDestinations)
+        #expect(model.destinationResults.isEmpty)
         #expect(!model.canSave)
     }
 
-    @Test func destinationsFilterByTextStraightAway() async throws {
+    @Test func typingSearchesEveryPlaceNotOnlyDirectOnes() async throws {
         let timetable = FakeTimetable()
         let model = model(timetable, store: try await temporaryStore())
         await model.chooseOrigin(PreviewTimetable.kingStreet)
+        // Only the interchange has a direct bus from King St.
         #expect(model.destinations == [PreviewTimetable.interchange])
 
-        model.updateSearchText("hill")
-        #expect(model.filteredDestinations == [PreviewTimetable.interchange])
-        model.updateSearchText("1030")
-        #expect(model.filteredDestinations == [PreviewTimetable.interchange])
-        model.updateSearchText("glenelg")
-        #expect(model.filteredDestinations.isEmpty)
-        model.updateSearchText("")
-        #expect(model.filteredDestinations == [PreviewTimetable.interchange])
+        model.updateSearchText("station")
+        #expect(model.isSearchingDestinations)
+        #expect(!model.hasSearched)
+        await model.searchTask?.value
 
-        // Filtering is local: the timetable was never searched.
+        // The stations need a change, and are offered all the same.
+        #expect(model.hasSearched)
+        #expect(model.destinationResults == [PreviewTimetable.city, PreviewTimetable.midway, PreviewTimetable.hilltop])
+        #expect(await timetable.log.searches == ["station"])
+        // The direct list is kept for when the field is cleared.
+        #expect(model.destinations == [PreviewTimetable.interchange])
+        #expect(model.originResults.isEmpty)
+
+        model.updateSearchText("hill")
+        await model.searchTask?.value
+        #expect(model.destinationResults == [PreviewTimetable.hilltop, PreviewTimetable.interchange])
+
+        model.updateSearchText("10100")
+        await model.searchTask?.value
+        #expect(model.destinationResults == [PreviewTimetable.city])
+    }
+
+    @Test func destinationSearchWaitsForTypingToPauseAndLeavesOutTheOrigin() async throws {
+        let timetable = FakeTimetable()
+        let model = model(timetable, store: try await temporaryStore())
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+
+        model.updateSearchText("K")
+        model.updateSearchText("Ki")
+        model.updateSearchText("King")
+        await model.searchTask?.value
+
+        #expect(await timetable.log.searches == ["King"])
+        // The only match is where the trip starts.
+        #expect(model.hasSearched)
+        #expect(model.destinationResults.isEmpty)
+        #expect(model.errorMessage == nil)
+
+        // The origin cannot be chosen as the destination either.
+        await model.chooseDestination(PreviewTimetable.kingStreet)
+        #expect(model.step == .destination)
+    }
+
+    @Test func clearingTheDestinationSearchShowsTheDirectPlacesAgain() async throws {
+        let timetable = FakeTimetable()
+        let model = model(timetable, store: try await temporaryStore())
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+        model.updateSearchText("station")
+        await model.searchTask?.value
+
+        model.updateSearchText("")
+
+        #expect(!model.isSearchingDestinations)
         #expect(model.searchTask == nil)
-        #expect(await timetable.log.searches.isEmpty)
+        #expect(model.destinationResults.isEmpty)
+        #expect(!model.hasSearched)
+        #expect(model.destinations == [PreviewTimetable.interchange])
+        #expect(await timetable.log.searches == ["station"])
+    }
+
+    @Test func aDestinationSearchFailureIsReported() async throws {
+        let store = try await temporaryStore()
+        let model = TripEditorModel(
+            timetable: PreviewTimetable(failure: .corruptBundle("bad page")), store: store, now: clock.read, debounce: .milliseconds(20))
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+
+        model.updateSearchText("City")
+        await model.searchTask?.value
+
+        #expect(model.destinationResults.isEmpty)
+        #expect(model.errorMessage == "The timetable file is damaged. Download it again.")
+    }
+
+    @Test func aDestinationWithNoDirectServiceCanBeChosenAndSaved() async throws {
+        // No route runs from King St to City Station: it takes a change.
+        let store = try await temporaryStore()
+        let model = model(FakeTimetable(routeList: []), store: store)
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+        model.updateSearchText("City")
+        await model.searchTask?.value
+        #expect(model.destinationResults == [PreviewTimetable.city])
+
+        await model.chooseDestination(PreviewTimetable.city)
+
+        #expect(model.step == .review)
+        #expect(model.destination == PreviewTimetable.city)
+        #expect(model.routes.isEmpty)
+        // No routes to choose between: the trip shows journeys with a change.
+        #expect(model.needsChange)
+        #expect(!model.showsRouteFilter)
+        #expect(model.canSave)
+        // The search is over.
+        #expect(model.searchText.isEmpty)
+        #expect(model.destinationResults.isEmpty)
+        #expect(!model.isSearchingDestinations)
+
+        #expect(await model.save())
+        let saved = await store.all()
+        #expect(saved.count == 1)
+        #expect(saved.first?.origin == PreviewTimetable.kingStreet)
+        #expect(saved.first?.destination == PreviewTimetable.city)
+        #expect(saved.first?.routeFilter == nil)
+    }
+
+    @Test func aDestinationWithADirectServiceFoundBySearchingOffersItsRoutes() async throws {
+        let model = model(FakeTimetable(routeList: severalRoutes), store: try await temporaryStore())
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+        model.updateSearchText("interchange")
+        await model.searchTask?.value
+
+        await model.chooseDestination(PreviewTimetable.interchange)
+
+        #expect(!model.needsChange)
+        #expect(model.showsRouteFilter)
+        #expect(model.routes == severalRoutes)
+        #expect(model.canSave)
+    }
+
+    @Test func aSearchStillRunningWhenADestinationIsChosenIsDropped() async throws {
+        let model = model(FakeTimetable(routeList: []), store: try await temporaryStore())
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+        model.updateSearchText("station")
+        let search = model.searchTask
+
+        await model.chooseDestination(PreviewTimetable.city)
+        await search?.value
+
+        #expect(model.step == .review)
+        #expect(model.destinationResults.isEmpty)
+        #expect(!model.hasSearched)
+
+        // Going back starts with an empty field and the direct places.
+        model.clearDestination()
+        #expect(model.step == .destination)
+        #expect(model.searchText.isEmpty)
+        #expect(!model.needsChange)
+        #expect(model.destinations == [PreviewTimetable.interchange])
+    }
+
+    @Test func whetherATripNeedsAChangeIsNotKnownUntilTheRoutesAreRead() async throws {
+        let model = model(PreviewTimetable(), store: try await temporaryStore())
+        await model.chooseOrigin(PreviewTimetable.city)
+        #expect(!model.needsChange)
+
+        // The routes cannot be read: nothing is claimed, and nothing is saved.
+        let broken = TripEditorModel(
+            timetable: PreviewTimetable(failure: .corruptBundle("bad page")), store: try await temporaryStore(), now: clock.read, debounce: .milliseconds(20))
+        await broken.chooseOrigin(PreviewTimetable.city)
+        await broken.chooseDestination(PreviewTimetable.hilltop)
+        #expect(broken.step == .review)
+        #expect(!broken.needsChange)
+        #expect(!broken.canSave)
+        #expect(broken.errorMessage != nil)
     }
 
     @Test func changingTheOriginStartsAgain() async throws {

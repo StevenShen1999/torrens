@@ -1,14 +1,14 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "feed_version": 9001,
   "valid_from": "2027-01-04",
   "valid_to": "2027-04-30",
   "generated_at": "2027-01-04T03:30:00Z",
   "bundle": {
     "url": "torrens-9001.sqlite.xz",
-    "bytes": 2480,
-    "sha256": "d8a1288e9083f1d56aa7ea802d666143dac0b6c983b2e9c21f42577cb96d1200",
-    "uncompressed_bytes": 57344,
-    "uncompressed_sha256": "c15341424dc214a3b35965ce9e5b770563ee27eb337a89df74143adf42f9a35b"
+    "bytes": 2892,
+    "sha256": "20e232d23948a815fabc6941a438b160d504d4e6b2bb031c535a91d0c6aa25a9",
+    "uncompressed_bytes": 73728,
+    "uncompressed_sha256": "bedda89788010342a7ce6299ad78935278ac1bc267d00954ebc08393a3674e45"
   }
 }

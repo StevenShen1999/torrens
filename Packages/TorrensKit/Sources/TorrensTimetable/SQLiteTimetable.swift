@@ -6,8 +6,14 @@ import TorrensCore
 /// The bundle is opened read-only and never written to. The actor owns the
 /// connection, so queries run one at a time.
 public actor SQLiteTimetable: TimetableQuerying {
-    private let database: SQLiteDatabase
-    private let bundleInfo: TimetableInfo
+    let database: SQLiteDatabase
+    let bundleInfo: TimetableInfo
+    /// The journey planner's loaded network, built on first use (see `Planner/`).
+    var journeyPlanner: JourneyPlanner?
+    /// Decoded route lines, kept between map requests (see `Geometry/`).
+    var geometryCache: GeometryCache?
+    /// The places search reads. Filled by the first search.
+    var placeIndex: PlaceIndex?
 
     /// How many service days `departures` searches, counting from the Adelaide
     /// date of `after`. The service day before it is always searched as well.
@@ -45,41 +51,40 @@ public actor SQLiteTimetable: TimetableQuerying {
 
     // MARK: Places
 
+    /// Finds places by name, stop number, street or suburb. Words match
+    /// whatever their case, accents and punctuation, and a street type
+    /// matches in either form: "wright road" finds "Stop 42 Wright Rd".
+    ///
+    /// A stop number or a name that starts with the query ranks first, so
+    /// "Victoria Sq" finds the tram stop "Victoria Square" ahead of the bus
+    /// stops "Stop G2 Victoria Sq". Then a match at the start of a later
+    /// word, a match inside a word, a match in the address (which ends with
+    /// the suburb), and last the query's words in any order across both.
     public func searchPlaces(matching text: String, limit: Int) async throws -> [Place] {
-        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // No name is anywhere near this long, and SQLite rejects huge patterns.
-        guard !query.isEmpty, query.utf8.count <= Self.longestQuery, limit > 0 else { return [] }
+        // No name is anywhere near this long.
+        guard text.utf8.count <= Self.longestQuery, limit > 0, let query = PlaceQuery(text) else { return [] }
+        return try loadPlaceIndex().search(query, limit: limit)
+    }
 
-        var bindings = SQLBindings()
-        let literal = Self.globPattern(matching: query)
-        let anywhere = bindings.add(.text("*\(literal)*"))
-        let atStart = bindings.add(.text("\(literal)*"))
-        let atWordStart = bindings.add(.text("*[^0-9A-Za-z]\(literal)*"))
-        let rowLimit = bindings.add(.int(limit))
-        // A stop code is a number, so only a query made of digits can match
-        // one. A station has no code of its own: its platforms' codes count.
-        var codeMatch = "0"
-        if query.allSatisfy({ $0.isASCII && $0.isNumber }) {
-            let codePrefix = bindings.add(.text("\(query)*"))
-            codeMatch = """
-                (IFNULL(CAST(p.code AS TEXT) GLOB \(codePrefix), 0)
-                 OR EXISTS (SELECT 1 FROM stop c WHERE c.parent = p.id AND CAST(c.code AS TEXT) GLOB \(codePrefix)))
-                """
+    /// The places search reads, loaded on the first search and kept.
+    private func loadPlaceIndex() throws -> PlaceIndex {
+        if let placeIndex { return placeIndex }
+        // A stop code is a number. A station has none of its own: its
+        // platforms' codes count.
+        var codes: [Int: [String]] = [:]
+        let pairs = try database.rows("SELECT IFNULL(parent, id), code FROM stop WHERE code IS NOT NULL", []) { ($0.int(0), $0.int(1)) }
+        for (id, code) in pairs {
+            codes[id, default: []].append(String(code))
         }
-        // A code match or a name that starts with the query ranks first, so
-        // "Victoria Sq" finds the tram stop "Victoria Square" ahead of the bus
-        // stops "Stop G2 Victoria Sq". Then a match at the start of a later
-        // word, then a match anywhere.
         let sql = """
-            SELECT id, name, descr, code, is_station, modes
-            FROM (SELECT p.*, \(codeMatch) AS code_match FROM stop p WHERE p.parent IS NULL AND p.modes <> 0)
-            WHERE code_match OR name GLOB \(anywhere)
-            ORDER BY
-                CASE WHEN code_match OR name GLOB \(atStart) THEN 0 WHEN name GLOB \(atWordStart) THEN 1 ELSE 2 END,
-                name COLLATE \(NameOrder.collationName), id
-            LIMIT \(rowLimit)
+            SELECT id, name, descr, code, is_station, modes FROM stop
+            WHERE parent IS NULL AND modes <> 0
+            ORDER BY name COLLATE \(NameOrder.collationName), id
             """
-        return try database.rows(sql, bindings.values) { Self.place($0, at: 0) }
+        let places = try database.rows(sql, []) { Self.place($0, at: 0) }
+        let index = PlaceIndex(entries: places.map { PlaceIndex.Entry(place: $0, codes: codes[$0.id] ?? []) })
+        placeIndex = index
+        return index
     }
 
     public func place(id: Int) async throws -> Place? {
@@ -154,7 +159,7 @@ public actor SQLiteTimetable: TimetableQuerying {
 
     /// Timetable times are whole seconds. Rounding `after` up keeps a service
     /// that left half a second ago off the list.
-    private static func wholeSecondsUp(from start: Date, to after: Date) -> Int {
+    static func wholeSecondsUp(from start: Date, to after: Date) -> Int {
         Int(after.timeIntervalSince(start).rounded(.up))
     }
 
@@ -184,7 +189,7 @@ public actor SQLiteTimetable: TimetableQuerying {
 
     /// The place's own stop id plus its children: the ids that can appear in
     /// `pattern_stop`. Empty if the bundle does not have the place.
-    private func stopIDs(of place: Place) throws -> [Int] {
+    func stopIDs(of place: Place) throws -> [Int] {
         try database.rows("SELECT id FROM stop WHERE id = ?1 OR parent = ?1", [.int(place.id)]) { $0.int(0) }
     }
 
@@ -196,7 +201,7 @@ public actor SQLiteTimetable: TimetableQuerying {
     /// in one pattern pairs a trip several times; `GROUP BY` keeps the pair
     /// with the smallest (departure, arrival), which SQLite guarantees is the
     /// row the other columns come from when a query has a single `MIN`.
-    private func departures(on day: ServiceDate, from origins: [Int], to destinations: [Int], routes: [String]?, notBefore seconds: Int, limit: Int) throws
+    func departures(on day: ServiceDate, from origins: [Int], to destinations: [Int], routes: [String]?, notBefore seconds: Int, limit: Int) throws
         -> [Departure]
     {
         var bindings = SQLBindings()
@@ -217,7 +222,7 @@ public actor SQLiteTimetable: TimetableQuerying {
             )
             SELECT t.id, t.start + oa.dep AS dep, t.start + ob.arr AS arr, \(Self.routeColumns), h.text,
                    sa.id, sa.name, sa.descr, sa.code, sb.id, sb.name, sb.descr, sb.code,
-                   MIN((t.start + oa.dep) * 1000000 + t.start + ob.arr)
+                   MIN((t.start + oa.dep) * 1000000 + t.start + ob.arr), pa.seq, pb.seq
             \(Self.legJoin)
             JOIN trip t ON t.pattern = pa.pattern_id
             JOIN timing_offset oa ON oa.timing_id = t.timing AND oa.seq = pa.seq
@@ -245,57 +250,42 @@ public actor SQLiteTimetable: TimetableQuerying {
                 departure: AdelaideCalendar.date(on: day, secondsIntoServiceDay: row.int(1)),
                 arrival: AdelaideCalendar.date(on: day, secondsIntoServiceDay: row.int(2)),
                 boardStop: Self.stopRef(row, at: 10),
-                alightStop: Self.stopRef(row, at: 14))
+                alightStop: Self.stopRef(row, at: 14),
+                boardSequence: row.int(19),
+                alightSequence: row.int(20))
         }
     }
 
     // MARK: SQL fragments
 
     /// Every pair of a stop (`pa`) and a later stop (`pb`) of one pattern.
-    private static let legJoin = """
+    static let legJoin = """
         FROM pattern_stop pa
         JOIN pattern_stop pb ON pb.pattern_id = pa.pattern_id AND pb.seq > pa.seq
         """
 
     /// Pickup or drop-off type 1 means "not available" (see `pattern_stop.flags`).
-    private static let canBoardAndAlight = "(pa.flags & 3) <> 1 AND ((pb.flags >> 2) & 3) <> 1"
+    static let canBoardAndAlight = "(pa.flags & 3) <> 1 AND ((pb.flags >> 2) & 3) <> 1"
 
     /// The columns `route(_:at:)` reads, for a `route` table aliased `r`.
-    private static let routeColumns = "r.gtfs_id, r.short, r.long, r.type, r.color, r.text_color"
-
-    /// A `GLOB` pattern that matches `text` itself: `*`, `?` and `[` lose
-    /// their special meaning, and ASCII letters match in either case (which
-    /// `GLOB` does not do by itself). `%` and `_` mean nothing to `GLOB`.
-    private static func globPattern(matching text: String) -> String {
-        var pattern = ""
-        for character in text {
-            if character.isASCII, character.isLetter {
-                pattern += "[\(character.lowercased())\(character.uppercased())]"
-            } else if character == "*" || character == "?" || character == "[" {
-                pattern += "[\(character)]"
-            } else {
-                pattern.append(character)
-            }
-        }
-        return pattern
-    }
+    static let routeColumns = "r.gtfs_id, r.short, r.long, r.type, r.color, r.text_color"
 
     // MARK: Rows
 
     /// Reads `id, name, descr, code, is_station, modes` starting at `column`.
-    private static func place(_ row: SQLRow, at column: Int32) -> Place {
+    static func place(_ row: SQLRow, at column: Int32) -> Place {
         Place(
             id: row.int(column), name: row.text(column + 1), detail: row.optionalText(column + 2), code: row.optionalInt(column + 3),
             isStation: row.int(column + 4) != 0, modes: ModeSet(rawValue: row.int(column + 5)))
     }
 
     /// Reads `id, name, descr, code` starting at `column`.
-    private static func stopRef(_ row: SQLRow, at column: Int32) -> StopRef {
+    static func stopRef(_ row: SQLRow, at column: Int32) -> StopRef {
         StopRef(id: row.int(column), name: row.text(column + 1), detail: row.optionalText(column + 2), code: row.optionalInt(column + 3))
     }
 
     /// Reads `routeColumns` starting at `column`.
-    private static func route(_ row: SQLRow, at column: Int32) -> RouteInfo {
+    static func route(_ row: SQLRow, at column: Int32) -> RouteInfo {
         RouteInfo(
             id: row.text(column), shortName: row.text(column + 1), longName: row.text(column + 2), mode: Mode(routeType: row.int(column + 3)),
             colorHex: row.optionalText(column + 4), textColorHex: row.optionalText(column + 5))
@@ -305,7 +295,7 @@ public actor SQLiteTimetable: TimetableQuerying {
 
     /// Names are put in order by SQLite (see `NameOrder`); departures from
     /// several service days are merged here.
-    private static func inDepartureOrder(_ lhs: Departure, _ rhs: Departure) -> Bool {
+    static func inDepartureOrder(_ lhs: Departure, _ rhs: Departure) -> Bool {
         if lhs.departure != rhs.departure { return lhs.departure < rhs.departure }
         if lhs.arrival != rhs.arrival { return lhs.arrival < rhs.arrival }
         if lhs.serviceDate != rhs.serviceDate { return lhs.serviceDate < rhs.serviceDate }

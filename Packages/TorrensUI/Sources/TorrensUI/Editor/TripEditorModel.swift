@@ -9,20 +9,26 @@ final class TripEditorModel {
     enum Step: Equatable {
         /// Searching for where the trip starts.
         case origin
-        /// Picking from the places reachable from the origin.
+        /// Picking where the trip ends: one of the places with a direct
+        /// service from the origin, or any place found by searching.
         case destination
         /// Both ends chosen: pick routes if there are several, then save.
         case review
     }
 
     /// The text in the search field: the origin search in the first step, the
-    /// destination filter in the second.
+    /// destination search in the second.
     private(set) var searchText = ""
     private(set) var originResults: [Place] = []
     /// `true` once a search for the current text has come back.
     private(set) var hasSearched = false
     private(set) var origin: Place?
+    /// The places with a direct service from the origin, listed while the
+    /// destination search field is empty.
     private(set) var destinations: [Place] = []
+    /// Every place matching the destination search, whether or not a direct
+    /// service runs there. Never contains the origin.
+    private(set) var destinationResults: [Place] = []
     private(set) var destination: Place?
     private(set) var routes: [RouteInfo] = []
     /// Route ids to save with the trip. `nil` means every route.
@@ -59,70 +65,88 @@ final class TripEditorModel {
         return .review
     }
 
-    /// The route step is skipped when there is nothing to choose between.
+    /// The route step is skipped when there is nothing to choose between:
+    /// one direct route, or none.
     var showsRouteFilter: Bool { step == .review && routes.count > 1 }
 
+    /// `true` once both ends are chosen and no direct service joins them, so
+    /// the trip will show journeys with a change and has no routes to pick.
+    var needsChange: Bool { step == .review && routesLoaded && routes.isEmpty }
+
+    /// A trip can be saved whether or not a direct service exists.
     var canSave: Bool { step == .review && routesLoaded }
 
-    /// The destinations matching the filter text, by name or stop number.
-    var filteredDestinations: [Place] {
-        let query = searchText.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return destinations }
-        return destinations.filter { place in
-            place.name.localizedCaseInsensitiveContains(query) || place.code.map(String.init)?.hasPrefix(query) == true
-        }
-    }
+    /// `true` while the destination step lists search results instead of the
+    /// places with a direct service.
+    var isSearchingDestinations: Bool { step == .destination && !query.isEmpty }
 
-    // MARK: Step 1: origin
+    private var query: String { searchText.trimmingCharacters(in: .whitespaces) }
 
-    /// Call as the user types. In the origin step this searches once typing
-    /// pauses; in the destination step it filters the list straight away.
+    // MARK: Search
+
+    /// Call as the user types. Searches every place once typing pauses: for
+    /// the origin in the first step, for the destination in the second.
     func updateSearchText(_ text: String) {
         guard text != searchText else { return }
         searchText = text
-        guard step == .origin else { return }
+        let step = step
+        guard step != .review else { return }
         searchTask?.cancel()
         hasSearched = false
-        let query = text.trimmingCharacters(in: .whitespaces)
+        let query = query
         guard !query.isEmpty else {
             searchTask = nil
             originResults = []
+            destinationResults = []
             errorMessage = nil
             return
         }
         searchTask = Task { [debounce] in
             try? await Task.sleep(for: debounce)
             guard !Task.isCancelled else { return }
-            await search(for: query)
+            await search(for: query, in: step)
         }
     }
 
-    private func search(for query: String) async {
+    private func search(for query: String, in step: Step) async {
         do {
             let results = try await timetable.searchPlaces(matching: query, limit: Self.searchLimit)
-            guard isCurrentSearch(query) else { return }
-            originResults = results
+            guard isCurrentSearch(query, in: step) else { return }
+            if step == .origin {
+                originResults = results
+            } else {
+                // A trip cannot end where it starts.
+                destinationResults = results.filter { $0.id != origin?.id }
+            }
             errorMessage = nil
         } catch {
-            guard isCurrentSearch(query) else { return }
+            guard isCurrentSearch(query, in: step) else { return }
             originResults = []
+            destinationResults = []
             errorMessage = error.localizedDescription
         }
         hasSearched = true
     }
 
-    /// `false` when the text has changed or an origin was picked meanwhile.
-    private func isCurrentSearch(_ query: String) -> Bool {
-        !Task.isCancelled && step == .origin && query == searchText.trimmingCharacters(in: .whitespaces)
+    /// `false` when the text has changed or a place was picked meanwhile.
+    private func isCurrentSearch(_ query: String, in step: Step) -> Bool {
+        !Task.isCancelled && self.step == step && query == self.query
     }
 
-    func chooseOrigin(_ place: Place) async {
+    private func endSearch() {
         searchTask?.cancel()
         searchTask = nil
-        origin = place
         searchText = ""
         originResults = []
+        destinationResults = []
         hasSearched = false
+    }
+
+    // MARK: Step 1: origin
+
+    func chooseOrigin(_ place: Place) async {
+        endSearch()
+        origin = place
         destinations = []
         errorMessage = nil
         isLoading = true
@@ -139,19 +163,22 @@ final class TripEditorModel {
 
     /// Back to step 1.
     func clearOrigin() {
+        endSearch()
         origin = nil
         destinations = []
-        searchText = ""
         errorMessage = nil
         clearDestination()
     }
 
     // MARK: Step 2: destination
 
+    /// Picks where the trip ends: a place with a direct service, or any other
+    /// place, which then needs a change. Loads the direct routes between the
+    /// two ends; there may be none.
     func chooseDestination(_ place: Place) async {
-        guard let origin else { return }
+        guard let origin, place.id != origin.id else { return }
+        endSearch()
         destination = place
-        searchText = ""
         routes = []
         routeFilter = nil
         routesLoaded = false
@@ -171,6 +198,7 @@ final class TripEditorModel {
 
     /// Back to step 2.
     func clearDestination() {
+        endSearch()
         destination = nil
         routes = []
         routeFilter = nil

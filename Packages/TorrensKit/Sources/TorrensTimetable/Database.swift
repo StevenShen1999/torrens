@@ -44,6 +44,16 @@ struct SQLRow {
     func optionalText(_ column: Int32) -> String? {
         sqlite3_column_text(statement, column).map { String(cString: $0) }
     }
+
+    func double(_ column: Int32) -> Double {
+        sqlite3_column_double(statement, column)
+    }
+
+    /// A BLOB column's bytes. Empty for NULL.
+    func data(_ column: Int32) -> Data {
+        guard let bytes = sqlite3_column_blob(statement, column) else { return Data() }
+        return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, column)))
+    }
 }
 
 /// A read-only connection to a SQLite file, with the `NAMEORDER` collation

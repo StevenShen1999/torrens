@@ -52,6 +52,43 @@ public actor SavedTripStore {
         try save(trips)
     }
 
+    /// Puts the saved trips in the order of `ids`. A trip that is not named
+    /// keeps its place after the ones that are.
+    public func setOrder(_ ids: [UUID]) throws {
+        let trips = all()
+        var position: [UUID: Int] = [:]
+        for (index, id) in ids.enumerated() where position[id] == nil { position[id] = index }
+        let ordered = trips.enumerated().sorted { left, right in
+            let leftKey = position[left.element.id] ?? ids.count + left.offset
+            let rightKey = position[right.element.id] ?? ids.count + right.offset
+            return leftKey < rightKey
+        }
+        try save(ordered.map(\.element))
+    }
+
+    /// Moves a trip into the collection called `name`, or out of its
+    /// collection when `name` is `nil` or blank. Does nothing if the trip is
+    /// not saved.
+    public func setCollection(_ name: String?, forTrip id: UUID) throws {
+        var trips = all()
+        guard let index = trips.firstIndex(where: { $0.id == id }) else { return }
+        trips[index].collection = SavedTrip.collectionName(name)
+        try save(trips)
+    }
+
+    /// Gives every trip in the collection `name` the collection `newName`:
+    /// a new name renames the collection, another collection's name merges
+    /// the two, and `nil` takes the trips out of any collection. No trip is
+    /// removed.
+    public func renameCollection(_ name: String, to newName: String?) throws {
+        var trips = all()
+        let renamed = SavedTrip.collectionName(newName)
+        for index in trips.indices where trips[index].collection == name {
+            trips[index].collection = renamed
+        }
+        try save(trips)
+    }
+
     private func load() -> [SavedTrip] {
         guard let data = try? Data(contentsOf: fileURL) else { return [] }
         let decoder = JSONDecoder()

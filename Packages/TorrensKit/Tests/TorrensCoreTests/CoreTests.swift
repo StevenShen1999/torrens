@@ -78,7 +78,7 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
 
     @Test func manifestDecodesThePublishedShape() throws {
         let manifest = try JSONDecoder().decode(BundleManifest.self, from: Data(contentsOf: Fixtures.manifest))
-        #expect(manifest.schemaVersion == 1)
+        #expect(manifest.schemaVersion == 2)
         #expect(manifest.feedVersion == 9001)
         #expect(manifest.validFrom == "2027-01-04")
         #expect(manifest.validTo == "2027-04-30")
@@ -135,6 +135,67 @@ private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: I
 
         try await store.remove(id: a.id)
         #expect(await store.all().map(\.id) == [b.id, c.id])
+    }
+
+    @Test func collectionsAreSavedRenamedMergedAndEmptied() async throws {
+        let file = temporaryFile()
+        let store = SavedTripStore(fileURL: file)
+        let a = trip(PreviewTimetable.city, PreviewTimetable.hilltop)
+        let b = trip(PreviewTimetable.city, PreviewTimetable.midway)
+        let c = trip(PreviewTimetable.kingStreet, PreviewTimetable.interchange)
+        for item in [a, b, c] { try await store.add(item) }
+        #expect(await store.all().allSatisfy { $0.collection == nil })
+
+        try await store.setCollection("  Work ", forTrip: a.id)
+        try await store.setCollection("Work", forTrip: b.id)
+        try await store.setCollection("Weekend", forTrip: c.id)
+        try await store.setCollection("Nowhere", forTrip: UUID())
+        #expect(await SavedTripStore(fileURL: file).all().map(\.collection) == ["Work", "Work", "Weekend"])
+
+        // Reversing a trip keeps it where it is.
+        try await store.update(await store.all()[0].reversed())
+        #expect(await store.all()[0].origin == PreviewTimetable.hilltop)
+        #expect(await store.all()[0].collection == "Work")
+
+        try await store.renameCollection("Work", to: "Office")
+        #expect(await store.all().map(\.collection) == ["Office", "Office", "Weekend"])
+        // Another collection's name merges the two.
+        try await store.renameCollection("Weekend", to: "Office")
+        #expect(await store.all().map(\.collection) == ["Office", "Office", "Office"])
+        try await store.setCollection("   ", forTrip: b.id)
+        #expect(await store.all().map(\.collection) == ["Office", nil, "Office"])
+        // Emptying a collection keeps its trips.
+        try await store.renameCollection("Office", to: nil)
+        #expect(await store.all().map(\.id) == [a.id, b.id, c.id])
+        #expect(await store.all().allSatisfy { $0.collection == nil })
+    }
+
+    @Test func aFileFromBeforeCollectionsStillLoads() async throws {
+        let file = temporaryFile()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let old = """
+            {"version": 1, "trips": [{"id": "5F0E5B5E-6C4B-4B38-9B4E-0D2A6C1C3F11", "createdAt": "2027-01-05T00:00:00Z",
+              "origin": {"id": 100, "name": "City Station", "isStation": true, "modes": 2},
+              "destination": {"id": 501, "name": "Hilltop Station", "isStation": true, "modes": 2}}]}
+            """
+        try Data(old.utf8).write(to: file)
+        let trips = await SavedTripStore(fileURL: file).all()
+        #expect(trips.map(\.origin.id) == [100])
+        #expect(trips.map(\.collection) == [nil])
+    }
+
+    @Test func setOrderPutsNamedTripsFirstInThatOrder() async throws {
+        let store = SavedTripStore(fileURL: temporaryFile())
+        let a = trip(PreviewTimetable.city, PreviewTimetable.hilltop)
+        let b = trip(PreviewTimetable.city, PreviewTimetable.midway)
+        let c = trip(PreviewTimetable.kingStreet, PreviewTimetable.interchange)
+        for item in [a, b, c] { try await store.add(item) }
+
+        try await store.setOrder([c.id, a.id, b.id])
+        #expect(await store.all().map(\.id) == [c.id, a.id, b.id])
+        // A trip that is not named keeps its place after the others.
+        try await store.setOrder([b.id, UUID()])
+        #expect(await store.all().map(\.id) == [b.id, c.id, a.id])
     }
 
     @Test func unreadableFileIsSetAsideNotOverwritten() async throws {

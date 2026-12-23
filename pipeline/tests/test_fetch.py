@@ -12,6 +12,7 @@ from torrens_pipeline import fetch
 from torrens_pipeline.fetch import FetchError
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "gtfs-mini"
+READ_FILES = fetch.GTFS_FILES + fetch.OPTIONAL_GTFS_FILES
 
 
 def zip_feed(path, *, skip=(), extra=()):
@@ -20,8 +21,8 @@ def zip_feed(path, *, skip=(), extra=()):
         for source in sorted(FIXTURE.iterdir()):
             if source.name not in skip:
                 archive.write(source, source.name)
-        archive.writestr("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n")
         archive.writestr("Release Notes.txt", "Nothing to see here.\n")
+        archive.writestr("transfers.txt", "from_stop_id,to_stop_id,transfer_type\n")
         for name, content in extra:
             archive.writestr(name, content)
     return path
@@ -75,9 +76,19 @@ class ExtractTests(TempDirTestCase):
 
     def test_extracts_only_the_needed_files(self):
         fetch.extract_gtfs(zip_feed(self.tmp / "feed.zip"), self.dest)
-        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), sorted(fetch.GTFS_FILES))
-        for name in fetch.GTFS_FILES:
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), sorted(READ_FILES))
+        for name in READ_FILES:
             self.assertEqual((self.dest / name).read_bytes(), (FIXTURE / name).read_bytes())
+
+    def test_shapes_are_optional(self):
+        self.assertEqual(fetch.OPTIONAL_GTFS_FILES, ("shapes.txt",))
+        fetch.extract_gtfs(zip_feed(self.tmp / "feed.zip", skip=["shapes.txt"]), self.dest)
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), sorted(fetch.GTFS_FILES))
+
+    def test_refuses_duplicate_shapes(self):
+        with self.assertWarns(UserWarning):
+            path = zip_feed(self.tmp / "feed.zip", extra=[("shapes.txt", "shape_id\n")])
+        self.assert_refused(path, "shapes.txt appears more than once")
 
     def test_refuses_a_parent_directory_member(self):
         path = zip_feed(self.tmp / "feed.zip", extra=[("../evil.txt", "x")])
@@ -106,13 +117,13 @@ class ExtractTests(TempDirTestCase):
 
     def test_refuses_more_than_the_size_limit(self):
         path = zip_feed(self.tmp / "feed.zip")
-        total = sum((FIXTURE / name).stat().st_size for name in fetch.GTFS_FILES)
+        total = sum((FIXTURE / name).stat().st_size for name in READ_FILES)
         self.assert_refused(path, "more than the limit", max_bytes=total - 1)
         fetch.extract_gtfs(path, self.dest, max_bytes=total)
 
     def test_size_limit_holds_when_the_declared_size_lies(self):
         path = zip_feed(self.tmp / "feed.zip")
-        total = sum((FIXTURE / name).stat().st_size for name in fetch.GTFS_FILES)
+        total = sum((FIXTURE / name).stat().st_size for name in READ_FILES)
         check_declared = fetch._wanted_members
         # Skip the check of the sizes the zip declares, so only the count of bytes read can stop it.
         with mock.patch.object(fetch, "_wanted_members", lambda archive, label, _: check_declared(archive, label, 1 << 40)):

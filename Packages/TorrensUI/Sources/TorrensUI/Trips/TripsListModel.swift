@@ -11,11 +11,27 @@ struct TripRow: Identifiable, Hashable {
     var isAvailable: Bool
     /// "All routes", "Routes B1, B1X", or why the trip is unavailable.
     var subtitle: String
-    var mode: Mode
+    /// The modes to draw: one when a mode serves both ends, otherwise the
+    /// origin's and then the destination's (a bus stop and a station).
+    var modes: [Mode]
+
+    /// The first of `modes`.
+    var mode: Mode { modes.first ?? .bus }
 
     var id: UUID { trip.id }
 
     static let unavailableSubtitle = "No longer in the timetable"
+}
+
+/// The trips of one collection, or the trips in none.
+struct TripSection: Identifiable, Hashable {
+    /// The collection's name. `nil` for the trips in no collection.
+    var name: String?
+    var rows: [TripRow]
+    /// Where the section's first row is on the whole list.
+    var firstIndex: Int
+
+    var id: String { name.map { "collection.\($0)" } ?? "none" }
 }
 
 /// The saved trips list.
@@ -66,7 +82,7 @@ final class TripsListModel {
         do {
             guard let origin = try await timetable.place(id: saved.origin.id), let destination = try await timetable.place(id: saved.destination.id)
             else {
-                return TripRow(trip: saved, isAvailable: false, subtitle: TripRow.unavailableSubtitle, mode: TripText.mode(for: saved))
+                return TripRow(trip: saved, isAvailable: false, subtitle: TripRow.unavailableSubtitle, modes: TripText.modes(for: saved))
             }
             trip.origin = origin
             trip.destination = destination
@@ -79,15 +95,82 @@ final class TripsListModel {
             routes = (try? await timetable.routes(from: trip.origin, to: trip.destination)) ?? []
         }
         return TripRow(
-            trip: trip, isAvailable: true, subtitle: TripText.routeSummary(filter: trip.routeFilter, routes: routes), mode: TripText.mode(for: trip))
+            trip: trip, isAvailable: true, subtitle: TripText.routeSummary(filter: trip.routeFilter, routes: routes), modes: TripText.modes(for: trip))
     }
 
-    /// Removes rows at once and saves in the background. The returned task
-    /// finishes when the change is saved.
+    // MARK: Collections
+
+    /// The names of the collections, in the order they are listed.
+    var collections: [String] {
+        Set(rows.compactMap(\.trip.collection)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// The list as it is shown: the trips in no collection first, then each
+    /// collection under its name. Without collections it is one section.
+    var sections: [TripSection] {
+        var sections: [TripSection] = []
+        var count = 0
+        for name in [nil] + collections.map(Optional.some) {
+            let members = rows.filter { $0.trip.collection == name }
+            guard !members.isEmpty else { continue }
+            sections.append(TripSection(name: name, rows: members, firstIndex: count))
+            count += members.count
+        }
+        return sections
+    }
+
+    /// The collection a typed name means: the name without space around it,
+    /// in the spelling of a collection that already has it, whatever its
+    /// case. `nil` for a blank name.
+    func collection(named text: String?, besides renamed: String? = nil) -> String? {
+        guard let name = SavedTrip.collectionName(text) else { return nil }
+        return collections.first { $0 != renamed && $0.localizedCaseInsensitiveCompare(name) == .orderedSame } ?? name
+    }
+
+    /// Moves a trip into a collection, which is made if no trip is in it
+    /// yet, or out of its collection with `nil` or a blank name. Shows at
+    /// once and saves in the background.
     @discardableResult
-    func delete(at offsets: IndexSet) -> Task<Void, Never> {
-        let ids = offsets.map { rows[$0].id }
-        rows.remove(atOffsets: offsets)
+    func setCollection(_ text: String?, for id: UUID) -> Task<Void, Never> {
+        let name = collection(named: text)
+        guard let index = rows.firstIndex(where: { $0.id == id }), rows[index].trip.collection != name else { return Task {} }
+        rows[index].trip.collection = name
+        return Task {
+            do {
+                try await store.setCollection(name, forTrip: id)
+            } catch {
+                await saveFailed(error)
+            }
+        }
+    }
+
+    /// Renames a collection. Another collection's name merges the two, and
+    /// `nil` or a blank name takes the trips out of any collection: the
+    /// trips themselves stay.
+    @discardableResult
+    func renameCollection(_ name: String, to text: String?) -> Task<Void, Never> {
+        let newName = collection(named: text, besides: name)
+        guard newName != name else { return Task {} }
+        for index in rows.indices where rows[index].trip.collection == name {
+            rows[index].trip.collection = newName
+        }
+        return Task {
+            do {
+                try await store.renameCollection(name, to: newName)
+            } catch {
+                await saveFailed(error)
+            }
+        }
+    }
+
+    // MARK: Deleting and reordering
+
+    /// Removes rows of a section at once and saves in the background. The
+    /// returned task finishes when the change is saved.
+    @discardableResult
+    func delete(at offsets: IndexSet, in section: TripSection) -> Task<Void, Never> {
+        let ids = offsets.map { section.rows[$0].id }
+        rows.removeAll { ids.contains($0.id) }
         return Task {
             do {
                 for id in ids { try await store.remove(id: id) }
@@ -97,14 +180,19 @@ final class TripsListModel {
         }
     }
 
-    /// Reorders rows at once and saves in the background. Same semantics as
-    /// SwiftUI's `onMove`.
+    /// Reorders the rows of a section at once and saves in the background.
+    /// Same semantics as SwiftUI's `onMove`. The other sections' trips keep
+    /// their places.
     @discardableResult
-    func move(fromOffsets source: IndexSet, toOffset destination: Int) -> Task<Void, Never> {
-        rows.move(fromOffsets: source, toOffset: destination)
+    func move(fromOffsets source: IndexSet, toOffset destination: Int, in section: TripSection) -> Task<Void, Never> {
+        var moved = section.rows
+        moved.move(fromOffsets: source, toOffset: destination)
+        let slots = rows.indices.filter { rows[$0].trip.collection == section.name }
+        for (slot, row) in zip(slots, moved) { rows[slot] = row }
+        let order = rows.map(\.id)
         return Task {
             do {
-                try await store.move(fromOffsets: source, toOffset: destination)
+                try await store.setOrder(order)
             } catch {
                 await saveFailed(error)
             }

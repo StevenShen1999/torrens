@@ -20,40 +20,88 @@ import TorrensCore
         return BoardModel(trip: trip, timetable: timetable, store: saved, now: clock.read)
     }
 
-    @Test func loadsTheNextDepartures() async throws {
+    @Test func loadsTheNextJourneys() async throws {
         let model = try await model(trainTrip)
         #expect(model.phase == .loading)
-        #expect(model.departures.isEmpty)
+        #expect(model.journeys.isEmpty)
 
         await model.load()
 
         #expect(model.phase == .loaded)
-        #expect(model.departures.count == BoardModel.pageSize)
-        #expect(model.departures[0].departure == adelaide(2027, 1, 5, 10, 15))
-        #expect(model.departures[0].arrival == adelaide(2027, 1, 5, 10, 35))
-        #expect(model.departures[1].departure == adelaide(2027, 1, 5, 10, 30))
-        #expect(model.departures[0].route == PreviewTimetable.trainRoute)
-        #expect(model.departures[0].boardStop.id == PreviewTimetable.city.id)
+        #expect(model.journeys.count == BoardModel.pageSize)
+        #expect(BoardModel.pageSize == 10)
+        #expect(model.journeys[0].departure == adelaide(2027, 1, 5, 10, 15))
+        #expect(model.journeys[0].arrival == adelaide(2027, 1, 5, 10, 35))
+        #expect(model.journeys[1].departure == adelaide(2027, 1, 5, 10, 30))
+        // Between two stations every journey is one direct train.
+        #expect(model.journeys.allSatisfy { $0.legs.count == 1 && $0.changes == 0 })
+        #expect(model.journeys[0].rides[0].route == PreviewTimetable.trainRoute)
+        #expect(model.journeys[0].rides[0].boardStop.id == PreviewTimetable.city.id)
         #expect(model.routeSummary == "All routes")
     }
 
-    @Test func asksTheTimetableFromNowWithTheTripsRouteFilter() async throws {
+    @Test func asksForJourneysFromNowWithTheTripsRouteFilter() async throws {
         let timetable = FakeTimetable()
         let busTrip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.interchange, routeFilter: ["B1"])
         let model = try await model(busTrip, timetable)
 
         await model.load()
 
-        #expect(await timetable.log.departureRequests == [DepartureRequest(routes: ["B1"], after: clock.now, limit: BoardModel.pageSize)])
-        #expect(model.departures.count == BoardModel.pageSize)
-        #expect(model.departures.allSatisfy { $0.route.id == "B1" })
+        #expect(
+            await timetable.log.journeyRequests == [JourneyRequest(options: JourneyOptions(routes: ["B1"]), after: clock.now, limit: BoardModel.pageSize)])
+        #expect(model.journeys.count == BoardModel.pageSize)
+        #expect(model.rides.allSatisfy { $0.route.id == "B1" })
         #expect(model.routeSummary == "Route B1")
 
-        // No filter means every route.
+        // No filter means every journey, with up to three changes.
         let unfiltered = FakeTimetable()
         let other = try await self.model(trainTrip, unfiltered)
         await other.load()
-        #expect(await unfiltered.log.departureRequests.first?.routes == nil)
+        #expect(await unfiltered.log.journeyRequests == [JourneyRequest(options: JourneyOptions(maxChanges: 3, routes: nil), after: clock.now, limit: 10)])
+    }
+
+    @Test func aTripBetweenABusStopAndAStationListsJourneysWithAChange() async throws {
+        let trip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.city)
+        let model = try await model(trip)
+
+        await model.load()
+
+        // The 10:15 bus, a walk to Hilltop Station, the 10:45 train.
+        #expect(model.journeys.count == BoardModel.pageSize)
+        let first = model.journeys[0]
+        #expect(first.changes == 1)
+        #expect(first.departure == adelaide(2027, 1, 5, 10, 15))
+        #expect(first.arrival == adelaide(2027, 1, 5, 11, 5))
+        #expect(JourneySummary(first).steps == [.ride(PreviewTimetable.busRoute), .walk(metres: 150), .ride(PreviewTimetable.trainRoute)])
+        // Every ride on screen can be reached, in order, for live times.
+        #expect(model.rides.count == 2 * BoardModel.pageSize)
+        #expect(Array(model.rides.prefix(2)) == first.rides)
+        #expect(model.rides.map(\.route.id).prefix(4) == ["B1", "HILL", "B1", "HILL"])
+    }
+
+    @Test func aRouteFilterKeepsADirectTripDirectAndEmptiesOneThatNeedsAChange() async throws {
+        // With a filter the timetable returns direct services only. Here the
+        // saved route still runs between the stops but has nothing left to list.
+        let trip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.interchange, routeFilter: ["B1"])
+        let model = try await model(trip, FakeTimetable(routeList: [PreviewTimetable.busRoute], journeyList: []))
+
+        await model.load()
+
+        #expect(model.phase == .loaded)
+        #expect(model.journeys.isEmpty)
+        #expect(model.emptyReason == .noDirectServices)
+    }
+
+    @Test func aFilterOnATripWithNoDirectRouteSaysTheSavedRoutesAreGone() async throws {
+        // No direct route joins a bus stop and a station, so a filter saved for
+        // that pair names routes that do not run there.
+        let trip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.city, routeFilter: ["B1"])
+        let model = try await model(trip)
+
+        await model.load()
+
+        #expect(model.journeys.isEmpty)
+        #expect(model.emptyReason == .savedRoutesGone)
     }
 
     @Test func aFilterThatMatchesNothingGivesAnEmptyBoard() async throws {
@@ -65,10 +113,11 @@ import TorrensCore
         await model.load()
 
         #expect(model.phase == .loaded)
-        #expect(model.departures.isEmpty)
+        #expect(model.journeys.isEmpty)
         #expect(!model.canShowMore)
         // The board can say why: none of the saved routes runs here any more.
         #expect(model.savedRoutesAreGone)
+        #expect(model.emptyReason == .savedRoutesGone)
     }
 
     @Test func savedRoutesThatStillRunAreNotReportedGone() async throws {
@@ -83,59 +132,63 @@ import TorrensCore
         #expect(!unfiltered.savedRoutesAreGone)
     }
 
-    @Test func filterKeepsOnlyTheChosenRoutes() async throws {
-        let express = RouteInfo(id: "B1X", shortName: "B1X", longName: "Express", mode: .bus)
-        let list = [
-            departure(at: adelaide(2027, 1, 5, 10, 5), route: PreviewTimetable.busRoute),
-            departure(at: adelaide(2027, 1, 5, 10, 10), route: express),
-            departure(at: adelaide(2027, 1, 5, 10, 20), route: PreviewTimetable.busRoute),
-        ]
-        var trip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.interchange, routeFilter: ["B1X"])
-        let filtered = try await model(trip, FakeTimetable(departureList: list))
-        await filtered.load()
-        #expect(filtered.departures.map(\.route.id) == ["B1X"])
-
-        trip.routeFilter = nil
-        let all = try await model(trip, FakeTimetable(departureList: list))
-        await all.load()
-        #expect(all.departures.map(\.route.id) == ["B1", "B1X", "B1"])
-    }
-
-    @Test func reloadsOnceTheFirstDepartureHasGone() async throws {
+    @Test func reloadsOnceTheFirstJourneyHasGone() async throws {
         let timetable = FakeTimetable()
         let model = try await model(trainTrip, timetable)
         await model.load()
-        #expect(model.departures.first?.departure == adelaide(2027, 1, 5, 10, 15))
+        #expect(model.journeys.first?.departure == adelaide(2027, 1, 5, 10, 15))
 
         // Still to come, or leaving this very second: nothing to do.
         clock.now = adelaide(2027, 1, 5, 10, 14, 59)
         await model.refreshIfFirstDeparted()
         clock.now = adelaide(2027, 1, 5, 10, 15)
         await model.refreshIfFirstDeparted()
-        #expect(model.departures.first?.departure == adelaide(2027, 1, 5, 10, 15))
-        #expect(await timetable.log.departureRequests.count == 1)
+        #expect(model.journeys.first?.departure == adelaide(2027, 1, 5, 10, 15))
+        #expect(await timetable.log.journeyRequests.count == 1)
 
         // Gone: the list is fetched again from the new time.
         clock.now = adelaide(2027, 1, 5, 10, 15, 1)
         await model.refreshIfFirstDeparted()
 
         #expect(model.phase == .loaded)
-        #expect(model.departures.first?.departure == adelaide(2027, 1, 5, 10, 30))
-        #expect(model.departures.count == BoardModel.pageSize)
-        #expect(await timetable.log.departureRequests.last?.after == clock.now)
-        #expect(await timetable.log.departureRequests.count == 2)
+        #expect(model.journeys.first?.departure == adelaide(2027, 1, 5, 10, 30))
+        #expect(model.journeys.count == BoardModel.pageSize)
+        #expect(await timetable.log.journeyRequests.last?.after == clock.now)
+        #expect(await timetable.log.journeyRequests.count == 2)
     }
 
-    @Test func departedServicesAreDroppedFromAShortList() async throws {
-        let list = [departure(at: adelaide(2027, 1, 5, 10, 5)), departure(at: adelaide(2027, 1, 5, 10, 20))]
-        let model = try await model(trainTrip, FakeTimetable(departureList: list))
+    @Test func aJourneyThatStartsWithAWalkHasGoneOnceTheWalkShouldHaveStarted() async throws {
+        // From the interchange the journey is a walk to Hilltop Station and
+        // then the 10:15 train, so you set off at 10:12:30.
+        let timetable = FakeTimetable()
+        let trip = SavedTrip(origin: PreviewTimetable.interchange, destination: PreviewTimetable.city)
+        let model = try await model(trip, timetable)
         await model.load()
-        #expect(model.departures.count == 2)
+        #expect(model.journeys.first?.departure == adelaide(2027, 1, 5, 10, 12, 30))
+        #expect(model.journeys.first?.rides.first?.departure == adelaide(2027, 1, 5, 10, 15))
+
+        clock.now = adelaide(2027, 1, 5, 10, 12, 30)
+        await model.refreshIfFirstDeparted()
+        #expect(await timetable.log.journeyRequests.count == 1)
+
+        // Too late to walk there, though the train has not left yet.
+        clock.now = adelaide(2027, 1, 5, 10, 12, 31)
+        await model.refreshIfFirstDeparted()
+
+        #expect(await timetable.log.journeyRequests.count == 2)
+        #expect(model.journeys.first?.departure == adelaide(2027, 1, 5, 10, 27, 30))
+    }
+
+    @Test func journeysThatHaveGoneAreDroppedFromAShortList() async throws {
+        let list = [JourneyFixtures.direct(at: adelaide(2027, 1, 5, 10, 5)), JourneyFixtures.busWalkTrain(busAt: adelaide(2027, 1, 5, 10, 20))]
+        let model = try await model(trainTrip, FakeTimetable(journeyList: list))
+        await model.load()
+        #expect(model.journeys.count == 2)
 
         clock.now = adelaide(2027, 1, 5, 10, 6)
         await model.refreshIfFirstDeparted()
 
-        #expect(model.departures.map(\.departure) == [adelaide(2027, 1, 5, 10, 20)])
+        #expect(model.journeys == [list[1]])
     }
 
     @Test func pullToRefreshFetchesFromTheNewTime() async throws {
@@ -145,7 +198,7 @@ import TorrensCore
         clock.now = adelaide(2027, 1, 5, 11, 40)
         await model.load()
 
-        #expect(model.departures.first?.departure == adelaide(2027, 1, 5, 11, 45))
+        #expect(model.journeys.first?.departure == adelaide(2027, 1, 5, 11, 45))
     }
 
     @Test func errorState() async throws {
@@ -154,7 +207,8 @@ import TorrensCore
         await model.load()
 
         #expect(model.phase == .failed(message: "The timetable file is damaged. Download it again."))
-        #expect(model.departures.isEmpty)
+        #expect(model.journeys.isEmpty)
+        #expect(model.rides.isEmpty)
         #expect(!model.canShowMore)
     }
 
@@ -165,16 +219,49 @@ import TorrensCore
         await model.use(timetable: PreviewTimetable())
 
         #expect(model.phase == .loaded)
-        #expect(model.departures.count == BoardModel.pageSize)
+        #expect(model.journeys.count == BoardModel.pageSize)
     }
 
-    @Test func noMoreDirectServices() async throws {
-        let model = try await model(trainTrip, FakeTimetable(departureList: [departure(at: adelaide(2027, 1, 5, 9, 0))]))
+    @Test func noMoreJourneys() async throws {
+        let model = try await model(trainTrip, FakeTimetable(journeyList: [JourneyFixtures.direct(at: adelaide(2027, 1, 5, 9, 0))]))
 
         await model.load()
 
         #expect(model.phase == .loaded)
-        #expect(model.departures.isEmpty)
+        #expect(model.journeys.isEmpty)
+        // No route filter: there may have been journeys with changes too.
+        #expect(model.emptyReason == .noJourneys)
+
+        // With a filter the board only ever listed direct services.
+        var filtered = trainTrip
+        filtered.routeFilter = [PreviewTimetable.trainRoute.id]
+        let direct = try await self.model(filtered, FakeTimetable(journeyList: []))
+        await direct.load()
+        #expect(direct.journeys.isEmpty)
+        #expect(direct.emptyReason == .noDirectServices)
+    }
+
+    @Test func showingMoreSaysSoWhileTheJourneysAreBeingFound() async throws {
+        let gate = SearchGate()
+        let model = try await model(trainTrip, FakeTimetable(journeyGate: gate))
+        await model.load()
+        #expect(!model.isShowingMore)
+
+        await gate.close()
+        let more = Task { await model.showMore() }
+        #expect(await settled { await gate.waiting == 1 })
+        // Still the first page, with the wait showing.
+        #expect(model.isShowingMore)
+        #expect(model.journeys.count == 10)
+        // A second tap meanwhile asks for nothing more.
+        await model.showMore()
+        #expect(await gate.waiting == 1)
+
+        await gate.open()
+        await more.value
+        #expect(!model.isShowingMore)
+        #expect(model.journeys.count == 20)
+        #expect(model.canShowMore)
     }
 
     @Test func showMoreAsksForAnotherPage() async throws {
@@ -185,13 +272,18 @@ import TorrensCore
 
         await model.showMore()
 
-        #expect(model.departures.count == 2 * BoardModel.pageSize)
-        #expect(await timetable.log.departureRequests.last?.limit == 2 * BoardModel.pageSize)
+        #expect(model.journeys.count == 20)
+        #expect(await timetable.log.journeyRequests.map(\.limit) == [10, 20])
+        await model.showMore()
+        #expect(model.journeys.count == 30)
+        #expect(await timetable.log.journeyRequests.last?.limit == 30)
 
         // A short list means the timetable has nothing later.
-        let short = try await self.model(trainTrip, FakeTimetable(departureList: [departure(at: adelaide(2027, 1, 5, 10, 20))]))
+        let short = try await self.model(trainTrip, FakeTimetable(journeyList: [JourneyFixtures.direct(at: adelaide(2027, 1, 5, 10, 20))]))
         await short.load()
         #expect(!short.canShowMore)
+        await short.showMore()
+        #expect(short.journeys.count == 1)
     }
 
     @Test func reverseSwapsTheTripInPlace() async throws {
@@ -200,6 +292,7 @@ import TorrensCore
         let timetable = FakeTimetable()
         let model = try await model(busTrip, timetable, store: store)
         await model.load()
+        await model.showMore()
 
         await model.reverse()
 
@@ -209,9 +302,10 @@ import TorrensCore
         #expect(model.trip.routeFilter == nil)
         #expect(model.routeSummary == "All routes")
         #expect(model.phase == .loaded)
-        #expect(model.departures.first?.boardStop.id == PreviewTimetable.interchange.id)
-        #expect(model.departures.first?.headsign == PreviewTimetable.kingStreet.name)
-        #expect(await timetable.log.departureRequests.last?.routes == nil)
+        #expect(model.journeys.first?.rides.first?.boardStop.id == PreviewTimetable.interchange.id)
+        #expect(model.journeys.first?.rides.first?.headsign == PreviewTimetable.kingStreet.name)
+        // The filter is dropped with the direction, and paging starts again.
+        #expect(await timetable.log.journeyRequests.last == JourneyRequest(options: JourneyOptions(), after: clock.now, limit: BoardModel.pageSize))
 
         // Saved in the same position, with the same id.
         let saved = await store.all()
@@ -221,6 +315,20 @@ import TorrensCore
         await model.reverse()
         #expect(model.trip.origin == PreviewTimetable.kingStreet)
         #expect(await store.all()[1].origin == PreviewTimetable.kingStreet)
+    }
+
+    @Test func reversingATripThatNeedsAChangePlansTheWayBack() async throws {
+        let trip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.city)
+        let model = try await model(trip)
+        await model.load()
+
+        await model.reverse()
+
+        // The train to Hilltop Station, the walk, then the bus.
+        let first = try #require(model.journeys.first)
+        #expect(JourneySummary(first).steps == [.ride(PreviewTimetable.trainRoute), .walk(metres: 150), .ride(PreviewTimetable.busRoute)])
+        #expect(first.rides.first?.boardStop.id == PreviewTimetable.city.id)
+        #expect(first.rides.last?.alightStop.id == PreviewTimetable.kingStreet.id)
     }
 
     @Test func aReverseThatCannotBeSavedLeavesTheTripAlone() async throws {
@@ -236,7 +344,7 @@ import TorrensCore
 
         #expect(model.errorMessage != nil)
         #expect(model.trip == trainTrip)
-        #expect(model.departures.count == BoardModel.pageSize)
+        #expect(model.journeys.count == BoardModel.pageSize)
     }
 }
 
@@ -244,12 +352,12 @@ import TorrensCore
     @Test func todayHasNoHeaderAndLaterDaysDo() {
         let now = adelaide(2027, 1, 5, 23, 20)
         let list = [
-            departure(at: adelaide(2027, 1, 5, 23, 30)),
-            departure(at: adelaide(2027, 1, 5, 23, 50)),
+            JourneyFixtures.direct(at: adelaide(2027, 1, 5, 23, 30)),
+            JourneyFixtures.busWalkTrain(busAt: adelaide(2027, 1, 5, 23, 50)),
             // Belongs to the 5th's service day, but leaves after midnight.
-            departure(at: adelaide(2027, 1, 6, 0, 20)),
-            departure(at: adelaide(2027, 1, 6, 5, 40)),
-            departure(at: adelaide(2027, 1, 7, 5, 40)),
+            JourneyFixtures.direct(at: adelaide(2027, 1, 6, 0, 20)),
+            JourneyFixtures.direct(at: adelaide(2027, 1, 6, 5, 40)),
+            JourneyFixtures.direct(at: adelaide(2027, 1, 7, 5, 40)),
         ]
 
         let sections = BoardSection.sections(for: list, now: now, locale: australia)
@@ -257,11 +365,22 @@ import TorrensCore
         #expect(sections.map(\.header) == [nil, "Tomorrow", "Thursday"])
         #expect(sections.map(\.id) == [20270105, 20270106, 20270107])
         #expect(sections.map { $0.rows.map(\.index) } == [[0, 1], [2, 3], [4]])
-        #expect(sections[1].rows[0].departure == list[2])
+        #expect(sections[1].rows[0].journey == list[2])
+        #expect(sections[0].rows.map(\.id) == [list[0].id, list[1].id])
+    }
+
+    @Test func aJourneyIsFiledUnderTheDayYouSetOffNotTheDayItsFirstRideLeaves() {
+        // The walk starts at 23:59:30; the train leaves at 00:02 the next day.
+        let list = [JourneyFixtures.walkThenTrain(trainAt: adelaide(2027, 1, 6, 0, 2)), JourneyFixtures.direct(at: adelaide(2027, 1, 6, 0, 20))]
+
+        let sections = BoardSection.sections(for: list, now: adelaide(2027, 1, 5, 23, 40), locale: australia)
+
+        #expect(sections.map(\.header) == [nil, "Tomorrow"])
+        #expect(sections.map { $0.rows.map(\.index) } == [[0], [1]])
     }
 
     @Test func headersFollowTheClockPastMidnight() {
-        let list = [departure(at: adelaide(2027, 1, 6, 0, 20)), departure(at: adelaide(2027, 1, 6, 5, 40))]
+        let list = [JourneyFixtures.direct(at: adelaide(2027, 1, 6, 0, 20)), JourneyFixtures.direct(at: adelaide(2027, 1, 6, 5, 40))]
 
         let before = BoardSection.sections(for: list, now: adelaide(2027, 1, 5, 23, 59), locale: australia)
         #expect(before.map(\.header) == ["Tomorrow"])
@@ -272,7 +391,7 @@ import TorrensCore
     }
 
     @Test func aDepartureLeftBehindByMidnightJoinsToday() {
-        let list = [departure(at: adelaide(2027, 1, 5, 23, 59)), departure(at: adelaide(2027, 1, 6, 0, 10))]
+        let list = [JourneyFixtures.direct(at: adelaide(2027, 1, 5, 23, 59)), JourneyFixtures.direct(at: adelaide(2027, 1, 6, 0, 10))]
 
         let sections = BoardSection.sections(for: list, now: adelaide(2027, 1, 6, 0, 0, 30), locale: australia)
 

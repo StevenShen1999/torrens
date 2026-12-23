@@ -35,11 +35,13 @@ GTFS_FILES = (
     "trips.txt",
     "stops.txt",
 )
+# Read when present. Without shapes.txt the bundle has no route lines.
+OPTIONAL_GTFS_FILES = ("shapes.txt",)
 
 MAX_VERSION_BYTES = 64
 MAX_MANIFEST_BYTES = 1 << 20
 MAX_ZIP_BYTES = 256 << 20  # the real zip is about 23 MB
-MAX_UNCOMPRESSED_BYTES = 512 << 20  # the real stop_times.txt is about 95 MB
+MAX_UNCOMPRESSED_BYTES = 512 << 20  # the real stop_times.txt is about 95 MB, shapes.txt about 39 MB
 _CHUNK = 1 << 20
 
 
@@ -146,7 +148,7 @@ def _wanted_members(archive: zipfile.ZipFile, label: str, max_bytes: int) -> dic
         for name in (info.orig_filename, info.filename):
             if _is_unsafe(name):
                 raise FetchError(f"{label}: refusing a zip with the unsafe member path {name!r}")
-        if info.filename in GTFS_FILES:
+        if info.filename in GTFS_FILES or info.filename in OPTIONAL_GTFS_FILES:
             if info.filename in wanted:
                 raise FetchError(f"{label}: {info.filename} appears more than once")
             wanted[info.filename] = info
@@ -159,12 +161,12 @@ def _wanted_members(archive: zipfile.ZipFile, label: str, max_bytes: int) -> dic
 
 
 def extract_gtfs(zip_path: Path | str, dest_dir: Path | str, max_bytes: int = MAX_UNCOMPRESSED_BYTES) -> None:
-    """Unpack the GTFS files the compiler needs from zip_path into dest_dir.
+    """Unpack the GTFS files the compiler reads from zip_path into dest_dir.
 
     Member paths are never used as file paths: a member is matched by its exact
     name and written to dest_dir under that known name. A zip that holds an
     absolute or '..' member path is refused outright, as is one that lacks a
-    needed file or unpacks to more than max_bytes. On failure nothing is left
+    required file or unpacks to more than max_bytes. On failure nothing is left
     in dest_dir.
     """
     zip_path, dest_dir = Path(zip_path), Path(dest_dir)

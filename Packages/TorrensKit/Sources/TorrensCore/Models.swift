@@ -120,11 +120,17 @@ public struct Departure: Identifiable, Hashable, Sendable {
     public var arrival: Date
     public var boardStop: StopRef
     public var alightStop: StopRef
+    /// 0-based position of `boardStop` in the trip, as `StopCall.sequence`.
+    /// Tells the two visits apart when a loop route calls at a stop twice.
+    public var boardSequence: Int
+    /// 0-based position of `alightStop` in the trip.
+    public var alightSequence: Int
 
     public var id: String { "\(serviceDate.yyyymmdd)-\(tripID)" }
 
     public init(
-        tripID: Int, serviceDate: ServiceDate, route: RouteInfo, headsign: String, departure: Date, arrival: Date, boardStop: StopRef, alightStop: StopRef
+        tripID: Int, serviceDate: ServiceDate, route: RouteInfo, headsign: String, departure: Date, arrival: Date, boardStop: StopRef, alightStop: StopRef,
+        boardSequence: Int = 0, alightSequence: Int = 0
     ) {
         self.tripID = tripID
         self.serviceDate = serviceDate
@@ -134,7 +140,117 @@ public struct Departure: Identifiable, Hashable, Sendable {
         self.arrival = arrival
         self.boardStop = boardStop
         self.alightStop = alightStop
+        self.boardSequence = boardSequence
+        self.alightSequence = alightSequence
     }
+}
+
+/// A point on the map, in WGS84 degrees.
+public struct Coordinate: Hashable, Codable, Sendable {
+    public var latitude: Double
+    public var longitude: Double
+
+    public init(latitude: Double, longitude: Double) {
+        self.latitude = latitude
+        self.longitude = longitude
+    }
+}
+
+/// A walk between two stops: at either end of a journey, or between two rides.
+public struct Walk: Hashable, Sendable {
+    public var from: StopRef
+    public var to: StopRef
+    /// Straight-line distance.
+    public var metres: Int
+    /// When you set off. `end` is `start` plus the walking time
+    /// (`JourneyOptions.walkSecondsPerMetre` for each metre).
+    public var start: Date
+    public var end: Date
+
+    public init(from: StopRef, to: StopRef, metres: Int, start: Date, end: Date) {
+        self.from = from
+        self.to = to
+        self.metres = metres
+        self.start = start
+        self.end = end
+    }
+}
+
+/// One part of a journey.
+public enum Leg: Hashable, Sendable {
+    /// One vehicle, from where you board to where you get off.
+    case ride(Departure)
+    case walk(Walk)
+
+    public var start: Date {
+        switch self {
+        case .ride(let ride): ride.departure
+        case .walk(let walk): walk.start
+        }
+    }
+
+    public var end: Date {
+        switch self {
+        case .ride(let ride): ride.arrival
+        case .walk(let walk): walk.end
+        }
+    }
+}
+
+/// A way to get from a trip's origin to its destination: one ride, or several
+/// with changes of vehicle and short walks between stops.
+public struct Journey: Identifiable, Hashable, Sendable {
+    /// In order, never empty, with at least one ride. Two rides in a row mean
+    /// a change at the same stop; the wait is the gap between their times.
+    public var legs: [Leg]
+
+    public init(legs: [Leg]) {
+        self.legs = legs
+    }
+
+    /// A journey that is one direct service.
+    public init(direct ride: Departure) {
+        legs = [.ride(ride)]
+    }
+
+    public var rides: [Departure] {
+        legs.compactMap { leg in
+            if case .ride(let ride) = leg { ride } else { nil }
+        }
+    }
+
+    /// How many times you change vehicle.
+    public var changes: Int { max(rides.count - 1, 0) }
+
+    /// When you have to set off: the start of the first walk or ride.
+    public var departure: Date { legs.first?.start ?? .distantPast }
+
+    /// When you get there: the end of the last ride or walk.
+    public var arrival: Date { legs.last?.end ?? .distantPast }
+
+    public var id: String {
+        "\(Int(departure.timeIntervalSince1970))|" + rides.map(\.id).joined(separator: "+")
+    }
+}
+
+/// What a journey search may use.
+public struct JourneyOptions: Hashable, Sendable {
+    /// The most changes of vehicle a journey may have.
+    public var maxChanges: Int
+    /// GTFS route ids. When set, only direct services on these routes are
+    /// returned, with no walking: what a saved trip's route filter asks for.
+    public var routes: Set<String>?
+
+    public init(maxChanges: Int = 3, routes: Set<String>? = nil) {
+        self.maxChanges = maxChanges
+        self.routes = routes
+    }
+
+    /// The least time between getting off one vehicle and boarding the next,
+    /// before any walking.
+    public static let changeBufferSeconds = 120
+    /// Walking pace. Links are straight lines, so this is deliberately slow.
+    public static let walkSecondsPerMetre = 1.0
 }
 
 /// One stop of a service, for the full stop list.
@@ -168,19 +284,34 @@ public struct SavedTrip: Identifiable, Hashable, Codable, Sendable {
     /// GTFS route ids to show. `nil` means every route.
     public var routeFilter: Set<String>?
     public var createdAt: Date
+    /// The name of the collection the trip is grouped under on the trips
+    /// list, such as "Work". `nil` for a trip in no collection. A collection
+    /// is the trips that carry its name: it exists while one does.
+    public var collection: String?
 
-    public init(id: UUID = UUID(), origin: Place, destination: Place, routeFilter: Set<String>? = nil, createdAt: Date = Date()) {
+    public init(
+        id: UUID = UUID(), origin: Place, destination: Place, routeFilter: Set<String>? = nil, createdAt: Date = Date(), collection: String? = nil
+    ) {
         self.id = id
         self.origin = origin
         self.destination = destination
         self.routeFilter = routeFilter
         self.createdAt = createdAt
+        self.collection = collection
     }
 
-    /// The same trip in the other direction. Keeps the id; drops the route
-    /// filter because routes often differ by direction.
+    /// The same trip in the other direction. Keeps the id and the
+    /// collection; drops the route filter because routes often differ by
+    /// direction.
     public func reversed() -> SavedTrip {
-        SavedTrip(id: id, origin: destination, destination: origin, routeFilter: nil, createdAt: createdAt)
+        SavedTrip(id: id, origin: destination, destination: origin, routeFilter: nil, createdAt: createdAt, collection: collection)
+    }
+
+    /// A collection name as it is stored: without space around it, and
+    /// `nil` when nothing is left.
+    public static func collectionName(_ text: String?) -> String? {
+        guard let name = text?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name
     }
 }
 

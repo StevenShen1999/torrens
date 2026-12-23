@@ -19,17 +19,17 @@ import UIKit
     }
 
     @Test func minutesRoundDown() {
-        #expect(text(secondsBefore: 60) == "1 min")
-        #expect(text(secondsBefore: 3 * 60) == "3 min")
-        #expect(text(secondsBefore: 3 * 60 + 59) == "3 min")
-        #expect(text(secondsBefore: 59 * 60 + 59) == "59 min")
+        #expect(text(secondsBefore: 60) == "in 1 min")
+        #expect(text(secondsBefore: 3 * 60) == "in 3 min")
+        #expect(text(secondsBefore: 3 * 60 + 59) == "in 3 min")
+        #expect(text(secondsBefore: 59 * 60 + 59) == "in 59 min")
     }
 
     @Test func hoursAndMinutesUpToTwoHours() {
-        #expect(text(secondsBefore: 60 * 60) == "1 h")
-        #expect(text(secondsBefore: 65 * 60) == "1 h 5 min")
-        #expect(text(secondsBefore: 119 * 60 + 59) == "1 h 59 min")
-        #expect(text(secondsBefore: 120 * 60) == "2 h")
+        #expect(text(secondsBefore: 60 * 60) == "in 1 h")
+        #expect(text(secondsBefore: 65 * 60) == "in 1 h 5 min")
+        #expect(text(secondsBefore: 119 * 60 + 59) == "in 1 h 59 min")
+        #expect(text(secondsBefore: 120 * 60) == "in 2 h")
     }
 
     @Test func clockTimeOnceMoreThanTwoHoursAway() {
@@ -98,6 +98,44 @@ import UIKit
     }
 }
 
+@Suite struct DurationTests {
+    @Test func wholeMinutesRoundedDownUnlessAsked() {
+        #expect(TimeText.duration(0) == "under 1 min")
+        #expect(TimeText.duration(59) == "under 1 min")
+        #expect(TimeText.duration(60) == "1 min")
+        #expect(TimeText.duration(7 * 60 + 30) == "7 min")
+        #expect(TimeText.duration(59 * 60 + 59) == "59 min")
+        // A walk of two and a half minutes is given as three.
+        #expect(TimeText.duration(150, rounding: .up) == "3 min")
+        #expect(TimeText.duration(180, rounding: .up) == "3 min")
+        #expect(TimeText.duration(1, rounding: .up) == "1 min")
+        #expect(TimeText.duration(0, rounding: .up) == "under 1 min")
+    }
+
+    @Test func hoursAndMinutes() {
+        #expect(TimeText.duration(3600) == "1 h")
+        #expect(TimeText.duration(65 * 60) == "1 h 5 min")
+        #expect(TimeText.duration(2 * 3600 + 10 * 60 + 50, rounding: .up) == "2 h 11 min")
+        #expect(TimeText.duration(59 * 60 + 1, rounding: .up) == "1 h")
+        #expect(TimeText.duration(26 * 3600) == "26 h")
+    }
+
+    @Test func aNegativeDurationIsNothing() {
+        #expect(TimeText.duration(-90) == "under 1 min")
+        #expect(TimeText.spokenDuration(-90) == "under 1 minute")
+    }
+
+    @Test func spokenForm() {
+        #expect(TimeText.spokenDuration(20) == "under 1 minute")
+        #expect(TimeText.spokenDuration(60) == "1 minute")
+        #expect(TimeText.spokenDuration(450) == "7 minutes")
+        #expect(TimeText.spokenDuration(150, rounding: .up) == "3 minutes")
+        #expect(TimeText.spokenDuration(3600) == "1 hour")
+        #expect(TimeText.spokenDuration(65 * 60) == "1 hour 5 minutes")
+        #expect(TimeText.spokenDuration(2 * 3600 + 60) == "2 hours 1 minute")
+    }
+}
+
 @Suite struct TimeTextTests {
     @Test func clockIsAdelaideTime() {
         var utc = Calendar(identifier: .gregorian)
@@ -142,6 +180,50 @@ import UIKit
         #expect(TripText.mode(for: coachOnly) == .coach)
         let unknown = SavedTrip(origin: Place(id: 1, name: "A"), destination: Place(id: 2, name: "B"))
         #expect(TripText.mode(for: unknown) == .bus)
+    }
+
+    @Test func tripModesAreBothEndsWhenTheyShareNone() {
+        let trainTrip = SavedTrip(origin: PreviewTimetable.city, destination: PreviewTimetable.hilltop)
+        #expect(TripText.modes(for: trainTrip) == [.train])
+        // A bus stop to a station: the origin's mode, then the destination's.
+        let mixed = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.city)
+        #expect(TripText.modes(for: mixed) == [.bus, .train])
+        #expect(TripText.modes(for: mixed.reversed()) == [.train, .bus])
+        // Coaches serve both ends, though trains are City Station's main mode.
+        let coachOnly = SavedTrip(origin: PreviewTimetable.city, destination: Place(id: 1, name: "Far Town", modes: .coach))
+        #expect(TripText.modes(for: coachOnly) == [.coach])
+        // A place with no modes on record adds nothing.
+        let halfKnown = SavedTrip(origin: Place(id: 1, name: "A"), destination: PreviewTimetable.kingStreet)
+        #expect(TripText.modes(for: halfKnown) == [.bus])
+        let unknown = SavedTrip(origin: Place(id: 1, name: "A"), destination: Place(id: 2, name: "B"))
+        #expect(TripText.modes(for: unknown) == [.bus])
+        // The first of them is always the single mode `mode(for:)` picks.
+        for trip in [trainTrip, mixed, mixed.reversed(), coachOnly, halfKnown, unknown] {
+            #expect(TripText.modes(for: trip).first == TripText.mode(for: trip))
+        }
+    }
+
+    @Test func modeLabels() {
+        #expect(TripText.modesLabel([.bus]) == "Bus")
+        #expect(TripText.modesLabel([.bus, .train]) == "Bus and train")
+        #expect(TripText.modesLabel([.train, .schoolBus]) == "Train and school bus")
+        #expect(TripText.modesLabel([]) == "")
+    }
+
+    @Test func changesAndDistances() {
+        #expect(TripText.changes(0) == "Direct")
+        #expect(TripText.changes(1) == "1 change")
+        #expect(TripText.changes(3) == "3 changes")
+        #expect(TripText.distance(metres: 0) == "0 m")
+        #expect(TripText.distance(metres: 150) == "150 m")
+        #expect(TripText.distance(metres: 999) == "999 m")
+        #expect(TripText.distance(metres: 1000) == "1 km")
+        #expect(TripText.distance(metres: 1250) == "1.3 km")
+        #expect(TripText.distance(metres: 2040) == "2 km")
+        #expect(TripText.spokenDistance(metres: 1) == "1 metre")
+        #expect(TripText.spokenDistance(metres: 150) == "150 metres")
+        #expect(TripText.spokenDistance(metres: 1000) == "1 kilometre")
+        #expect(TripText.spokenDistance(metres: 1250) == "1.3 kilometres")
     }
 
     @Test func stopDescriptions() {

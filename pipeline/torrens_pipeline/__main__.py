@@ -15,7 +15,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import fetch
-from .compile import compile_bundle
+from .compile import SCHEMA_VERSION, compile_bundle
 from .manifest import MANIFEST_NAME, build_manifest, bundle_file_name, compress, dumps
 from .validate import DEFAULT_MAX_TRIP_DROP, ValidationError, adelaide_today, validate
 
@@ -78,13 +78,25 @@ def _github_output(**values: object) -> None:
             handle.writelines(f"{key}={value}\n" for key, value in values.items())
 
 
+def _older_schema(manifest: dict | None) -> int | None:
+    """The published bundle's schema version, when it is older than the one
+    this pipeline writes. A manifest that does not state one counts as current."""
+    schema = (manifest or {}).get("schema_version")
+    return schema if isinstance(schema, int) and not isinstance(schema, bool) and schema < SCHEMA_VERSION else None
+
+
 def _check(args: argparse.Namespace) -> int:
     upstream = fetch.fetch_version(args.version_url)
     manifest = fetch.load_manifest(args.manifest) if args.manifest else None
     published = manifest.get("feed_version") if manifest else None
-    changed = published != upstream
+    older_schema = _older_schema(manifest)
+    # The same feed is published again when the bundle format has moved on:
+    # an app built for the new format cannot read the old bundle.
+    changed = published != upstream or older_schema is not None
     print(f"upstream feed_version: {upstream}")
     print(f"published feed_version: {'none' if published is None else published}")
+    if older_schema is not None:
+        print(f"published schema_version: {older_schema} (this pipeline writes {SCHEMA_VERSION})")
     print(f"changed: {str(changed).lower()}")
     _github_output(changed=str(changed).lower(), version=upstream)
     return 0
@@ -109,16 +121,19 @@ def _build(args: argparse.Namespace, today: date | None, now: datetime | None) -
         stats = compile_bundle(gtfs_dir, bundle_path)
         print(
             f"compiled feed {stats.feed_version}: {stats.trips} trips, {stats.stops} stops, {stats.routes} routes, "
-            f"{stats.patterns} patterns, {stats.timings} timings, {stats.bundle_bytes} bytes"
+            f"{stats.patterns} patterns, {stats.timings} timings, {stats.links} links, {stats.shapes} route lines "
+            f"({stats.trips_with_line} trips have one), {stats.bundle_bytes} bytes"
         )
 
         previous = fetch.load_manifest(args.previous_manifest) if args.previous_manifest else None
         if args.previous_manifest and previous is None:
             print(f"no previous manifest at {args.previous_manifest}: skipping the trip count comparison")
         published = previous.get("feed_version") if previous else None
-        if isinstance(published, int) and published >= stats.feed_version:
+        if isinstance(published, int) and published >= stats.feed_version and _older_schema(previous) is None:
             # version.txt can run ahead of the zip, and upstream can roll back.
             # The app only ever moves to a higher version, so there is nothing to publish.
+            # (A published bundle in an older format is the exception: the same
+            # feed goes out again in the new one.)
             print(f"feed {stats.feed_version} is not newer than the published {published}: nothing to publish")
             _github_output(publish="false", version=stats.feed_version)
             return 0
@@ -146,7 +161,7 @@ def _build(args: argparse.Namespace, today: date | None, now: datetime | None) -
         raise
     print(f"wrote {bundle_out} ({len(compressed)} bytes)")
     print(f"wrote {manifest_out}")
-    _github_output(publish="true", version=stats.feed_version, bundle=bundle_out.name)
+    _github_output(publish="true", version=stats.feed_version, bundle=bundle_out.name, schema=stats.schema_version)
     return 0
 
 

@@ -10,6 +10,9 @@ public final class AppServices {
     public private(set) var timetable: (any TimetableQuerying)?
     public let savedTrips: SavedTripStore
     public let updater: any BundleUpdating
+    /// Live data from the backend, or `nil` when no backend address is set.
+    /// Screens hide their live parts when it is `nil` or failing.
+    public let live: (any LiveQuerying)?
 
     private let open: @Sendable (URL) throws -> any TimetableQuerying
 
@@ -19,11 +22,13 @@ public final class AppServices {
         timetable: (any TimetableQuerying)? = nil,
         savedTrips: SavedTripStore,
         updater: any BundleUpdating,
+        live: (any LiveQuerying)? = nil,
         open: @escaping @Sendable (URL) throws -> any TimetableQuerying
     ) {
         self.timetable = timetable
         self.savedTrips = savedTrips
         self.updater = updater
+        self.live = live
         self.open = open
     }
 

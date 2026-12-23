@@ -15,8 +15,10 @@ python3 -m unittest discover -s tests -t .                 # tests, no network n
 
 | Module | Job |
 |---|---|
-| `fetch.py` | Reads the upstream version, downloads the zip, unpacks the seven GTFS files the compiler needs |
+| `fetch.py` | Reads the upstream version, downloads the zip, unpacks the GTFS files the compiler reads |
 | `compile.py` | Compiles a GTFS folder into a SQLite bundle (`schema/bundle.sql`) |
+| `links.py` | Works out which stops are within walking distance of each other |
+| `shapes.py` | Turns `shapes.txt` into the line each trip follows on the map |
 | `validate.py` | Refuses a bundle that looks wrong |
 | `manifest.py` | Compresses the bundle and writes the manifest that describes it |
 | `__main__.py` | The command line |
@@ -74,7 +76,7 @@ python3 -m torrens_pipeline build --out dist \
 | `--zip FILE` | Compile this GTFS zip. With neither flag, `build` downloads the latest zip. |
 | `--previous-manifest URL_OR_PATH` | The last published manifest, for the trip count comparison. |
 | `--max-trip-drop FRACTION` | Largest allowed fall in trips, stops or routes since the previous manifest. Default `0.3`. |
-| `--bundle-url-base URL` | Write `bundle.url` as this address plus the file name; `{version}` becomes the feed version. Without it, `bundle.url` is the bare file name. |
+| `--bundle-url-base URL` | Write `bundle.url` as this address plus the file name; `{version}` becomes the feed version and `{schema}` the bundle's schema version. Without it, `bundle.url` is the bare file name. |
 | `--today YYYY-MM-DD` | Validate as if this were today in Adelaide. For trying the mini feed, which only covers early 2027. |
 
 `build` writes nothing into `--out` until validation passes. It writes the
@@ -84,8 +86,13 @@ When the feed version is not higher than the one in `--previous-manifest`,
 `build` writes nothing and exits 0: `version.txt` can run ahead of the zip, and
 the app never moves to a lower version.
 
+One exception: when the published bundle is in an older format (a lower
+`schema_version`), the same feed is built and published again, because an app
+built for the new format cannot read the old bundle. `check` reports `changed`
+for the same reason.
+
 When `$GITHUB_OUTPUT` is set, `build` appends `publish=true`,
-`version=<feed_version>` and `bundle=<file name>`, or `publish=false` and the
+`version=<feed_version>`, `bundle=<file name>` and `schema=<schema_version>`, or `publish=false` and the
 version when there was nothing new.
 
 ### Validation
@@ -97,6 +104,9 @@ version when there was nothing new.
 - no trip has a service that ever runs;
 - a stop call names a stop, or a trip names a route, that is not in the bundle;
 - no trip runs in the 7 days from today;
+- the bundle has no walking links;
+- fewer than 90% of trips have a route line (a feed without `shapes.txt` compiles, and stops here);
+- a route line does not decode, or does not have one stop index for each stop of a pattern that uses it;
 - trips, stops or routes fell by more than `--max-trip-drop` since `--previous-manifest`.
 
 The comparison needs `stats` in the previous manifest. `build` skips it when the
@@ -107,17 +117,77 @@ hand (Actions, Timetable, Run workflow) with a higher `max_trip_drop`.
 
 ### The zip is untrusted
 
-`build` never extracts the whole zip. It reads seven members by exact name:
+`build` never extracts the whole zip. It reads eight members by exact name:
 `feed_info.txt`, `routes.txt`, `calendar.txt`, `calendar_dates.txt`,
-`stop_times.txt`, `trips.txt`, `stops.txt`. It writes each under that same known
-name and ignores every other member.
+`stop_times.txt`, `trips.txt`, `stops.txt`, and `shapes.txt` when the zip has
+it. It writes each under that same known name and ignores every other member.
 
 `build` rejects the zip when:
 
 - any member path is absolute or contains `..`;
-- one of the seven files is missing or appears twice;
-- the seven files unpack to more than 512 MB;
+- one of the first seven files is missing, or any of the eight appears twice;
+- the files unpack to more than 512 MB;
 - the download is larger than 256 MB.
+
+## Walking links
+
+The journey planner in the app lets a passenger walk between stops that are
+close together. `links.py` writes those pairs into the bundle's `link` table.
+
+- A **served stop** is a stop some trip calls at. Stations and stops without
+  service have no links.
+- Two served stops are linked when they are at most 400 m apart in a straight
+  line.
+- The platforms of one station are linked whatever their distance.
+- Every pair is stored in both directions. `metres` is the distance rounded down.
+
+`tools/journey-reference/router.py` (`Network.build_links`) uses the same
+definition. On feed 1734 both give 28,358 pairs, so 56,716 rows.
+
+## Route lines
+
+The app draws each ride on the map along the line its vehicle follows.
+`shapes.py` builds those lines from `shapes.txt`. For each pattern and each
+shape its trips use:
+
+`place each stop on the shape -> add a point there -> simplify -> round -> store`
+
+| Step | Rule |
+|---|---|
+| Place | A stop starts where its `shape_dist_traveled` puts it on the shape. |
+| Move | It moves to the nearest point of the line within 300 m of there, measured along the line. It never moves back past the stop before it. |
+| Add | The line gets a point at every stop. |
+| Simplify | Douglas-Peucker at 2 m. The points at stops always stay. |
+| Round | To 1e-5 degrees, about 1 m. A point equal to the one before is dropped. |
+| Store | Lines with the same points and stop indexes share one `shape` row. |
+
+Each pattern's most used line goes into `pattern_shape`. Trips of that pattern
+on another line go into `trip_shape`. The line between two stops of a trip is
+then a slice of the stored points: `schema/bundle.sql` has the layout.
+
+Stops are placed by distance first because some routes are loops: they pass the
+same stop twice, and the nearest point of the whole line is often the wrong pass.
+
+A trip has no line when:
+
+- the feed has no `shapes.txt`, or the trip has no `shape_id`, and no other trip
+  of its pattern has a line;
+- its shape has fewer than two points, a point without a position or
+  `shape_dist_traveled`, or distances that go backwards;
+- one of its stops has no `shape_dist_traveled` or no position.
+
+A trip without a shape of its own follows its pattern's line when the pattern
+has one. The app joins the stops of a trip with no line with straight lines.
+
+On feed 1734 (45,412 trips, 1,895 shapes): 1,780 `shape` rows, 1,787
+`pattern_shape` rows, 115 `trip_shape` rows. Every trip has a line.
+
+| Feed 1734 | Bundle | Download (xz) | Compile |
+|---|---|---|---|
+| Schema 1 | 9.69 MB | 1.65 MB | 2.7 s |
+| Schema 2 | 11.72 MB | 2.31 MB | 5.3 s |
+| of which lines | 1.27 MB | 0.41 MB | |
+| of which links | 0.76 MB | 0.21 MB | |
 
 ## Exit codes
 
@@ -132,25 +202,30 @@ name and ignores every other member.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "feed_version": 9001,
   "valid_from": "2027-01-04",
   "valid_to": "2027-04-30",
   "generated_at": "2027-01-04T03:30:00Z",
   "bundle": {
     "url": "torrens-9001.sqlite.xz",
-    "bytes": 2480,
+    "bytes": 2892,
     "sha256": "…",
-    "uncompressed_bytes": 57344,
+    "uncompressed_bytes": 73728,
     "uncompressed_sha256": "…"
   },
-  "stats": { "trips": 15, "stops": 14, "routes": 4, "patterns": 5, "timings": 6 }
+  "stats": {
+    "trips": 15, "stops": 14, "routes": 4, "patterns": 5, "timings": 6,
+    "links": 8, "shapes": 5, "trips_with_line": 14
+  }
 }
 ```
 
 `bundle.url` is the bare file name. The app resolves it against the manifest's
 own URL, so the two files must sit side by side. The app ignores `stats`; the
-next `build` reads it.
+next `build` reads `trips`, `stops` and `routes` from it. `links` counts rows of
+the `link` table, `shapes` counts distinct route lines, and `trips_with_line`
+counts trips the app can draw along a line.
 
 The bundle is compressed with `lzma.compress(data, format=lzma.FORMAT_XZ)`.
 
@@ -182,7 +257,7 @@ manifest then names the new bundle.
 
 `.github/workflows/timetable.yml` runs every 6 hours and on manual dispatch:
 
-`unit tests -> check -> build (if changed) -> gh release create feed-<version> --latest`
+`unit tests -> check -> build (if changed) -> gh release create feed-<version>-v<schema> --latest`
 
 The app reads `https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json`
 (`TORRENS_MANIFEST_URL` in `project.yml`).
@@ -193,7 +268,7 @@ The app reads `https://github.com/happyBirthdayLiza/torrens/releases/latest/down
 - Create any other release in the repository with `--latest=false`. If another
   release becomes "latest", the manifest URL returns 404 for every user.
 - The manifest names the bundle by its own release address
-  (`…/releases/download/feed-<version>/…`), so a download that began before a
+  (`…/releases/download/feed-<version>-v<schema>/…`), so a download that began before a
   newer release still finishes.
 - A refused or failed build publishes nothing. The previous release stays latest.
 - Scheduled runs start once the workflow file is on the default branch. Until

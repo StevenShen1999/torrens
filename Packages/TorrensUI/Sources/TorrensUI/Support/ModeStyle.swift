@@ -22,6 +22,27 @@ enum Symbol: String, CaseIterable {
     case noTrips = "bookmark"
     case done = "checkmark.circle.fill"
     case unavailable = "questionmark.circle"
+    // Journeys.
+    case walk = "figure.walk"
+    case change = "arrow.triangle.swap"
+    case wait = "clock"
+    case stops = "list.bullet"
+    // Map.
+    case map = "map"
+    case locate = "location"
+    case vehicle = "location.north.circle.fill"
+    case stopPin = "circle.circle.fill"
+    // Live data.
+    case live = "dot.radiowaves.left.and.right"
+    case alert = "exclamationmark.bubble.fill"
+    case link = "arrow.up.right.square"
+    case retry = "arrow.clockwise"
+    // Collections of trips.
+    case collection = "folder"
+    case newCollection = "folder.badge.plus"
+    case leaveCollection = "folder.badge.minus"
+    case rename = "pencil"
+    case more = "ellipsis.circle"
 }
 
 extension Mode {
