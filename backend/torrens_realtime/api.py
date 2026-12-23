@@ -3,6 +3,8 @@
     GET /v1/predictions?feed=<feed_version>&trips=<trip_id>,...
     GET /v1/vehicles?feed=<feed_version>&trips=<trip_id>,...&routes=<route_id>,...
     GET /v1/alerts?routes=<route_id>,...&stops=<stop_id>,...&trips=<trip_id>,...
+    GET /v1/history?trips=<trip_id>,...&days=<1 to 28>
+    GET /v1/history/detail?trip=<trip_id>&days=<1 to 28>
 
 This module knows the routes, the limits and the status codes. The shape of a
 stop, a vehicle and an alert is in shapes.py. Neither knows about Lambda, and
@@ -13,20 +15,27 @@ import re
 import urllib.parse
 from typing import NamedTuple
 
+from . import shapes
 from .feeds import Feeds, Unavailable
+from .history import MAX_DAYS_SERVED, HistoryReader
 
 PREDICTIONS_PATH = "/v1/predictions"
 VEHICLES_PATH = "/v1/vehicles"
 ALERTS_PATH = "/v1/alerts"
+HISTORY_PATH = "/v1/history"
+HISTORY_DETAIL_PATH = "/v1/history/detail"
 MAX_IDS = 50  # of each kind, in one request
 # Whole trips are the largest answers, so predictions take fewer. The app splits
 # a longer list into several requests.
 MAX_PREDICTION_TRIPS = 20
+# A summary of 16 of the longest trips is about 70 KB. The app splits a longer list.
+MAX_HISTORY_TRIPS = 16
 
 _FEED = re.compile(r"[0-9]{1,9}")
 _TRIP_ID = re.compile(r"[0-9]{1,20}")
 _STOP_ID = re.compile(r"[0-9]{1,18}")
 _ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
+_DAYS = re.compile(r"[0-9]{1,2}")
 
 
 class Response(NamedTuple):
@@ -41,12 +50,15 @@ class _BadRequest(Exception):
 
 
 class Api:
-    def __init__(self, feeds: Feeds):
+    def __init__(self, feeds: Feeds, history: HistoryReader | None = None):
         self._feeds = feeds
+        self._history = history
         self._routes = {
             PREDICTIONS_PATH: self._get_predictions,
             VEHICLES_PATH: self._get_vehicles,
             ALERTS_PATH: self._get_alerts,
+            HISTORY_PATH: self._get_history,
+            HISTORY_DETAIL_PATH: self._get_history_detail,
         }
 
     def handle(self, method: str, path: str, raw_query: str) -> Response:
@@ -116,6 +128,39 @@ class Api:
         note |= {"found": len(alerts), "as_of": feed.as_of, "upstream": self._feeds.outcome}
         return Response(200, {"as_of": feed.as_of, "alerts": alerts}, {}, note)
 
+    def _get_history(self, query: dict[str, list[str]]) -> Response:
+        trip_ids = _ids(query, "trips", _TRIP_ID, MAX_HISTORY_TRIPS)
+        if not trip_ids:
+            raise _BadRequest("trips must be given once")
+        days = _days(query)
+        note = {"asked": len(trip_ids)}
+        if self._history is None:
+            return _error(502, "the history is unavailable", note=note)
+        try:
+            trips = self._history.summaries(trip_ids, days, shapes.history_summary)
+        except Unavailable:
+            return _error(502, "the history is unavailable", note=note)
+        note |= {"found": len(trips)}
+        return Response(200, {"days": days, "trips": trips}, {}, note)
+
+    def _get_history_detail(self, query: dict[str, list[str]]) -> Response:
+        values = query.get("trip", [])
+        if len(values) != 1:
+            raise _BadRequest("trip must be given once")
+        if not _TRIP_ID.fullmatch(values[0]):
+            raise _BadRequest("trip must be one trip id made of digits")
+        trip_id = values[0]
+        days = _days(query)
+        note = {"asked": 1}
+        if self._history is None:
+            return _error(502, "the history is unavailable", note=note)
+        try:
+            records = self._history.detail(trip_id, days)
+        except Unavailable:
+            return _error(502, "the history is unavailable", note=note)
+        note |= {"found": len(records)}
+        return Response(200, {"trip": trip_id, "days": [shapes.history_day(record) for record in records]}, {}, note)
+
     def _check_version(self, asked_feed: int, note: dict) -> Response | None:
         """A 409 or 502 response, or None when asked_feed is upstream's current version."""
         try:
@@ -140,6 +185,17 @@ def _feed(query: dict[str, list[str]]) -> int:
         raise _BadRequest("feed must be given once")
     if not _FEED.fullmatch(values[0]):
         raise _BadRequest("feed must be a whole number")
+    return int(values[0])
+
+
+def _days(query: dict[str, list[str]]) -> int:
+    values = query.get("days")
+    if values is None:
+        return MAX_DAYS_SERVED
+    if len(values) != 1:
+        raise _BadRequest("days must be given once")
+    if not _DAYS.fullmatch(values[0]) or not 1 <= int(values[0]) <= MAX_DAYS_SERVED:
+        raise _BadRequest(f"days must be a whole number from 1 to {MAX_DAYS_SERVED}")
     return int(values[0])
 
 

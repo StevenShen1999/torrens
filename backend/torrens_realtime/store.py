@@ -111,18 +111,30 @@ class DynamoStore:
 
     def _dynamo(self):
         if self._client is None:
-            import boto3  # provided by the Lambda runtime
-            from botocore.config import Config
-
-            # Each function writes one JSON line per run. botocore would add its
-            # own at INFO, such as "Found credentials in environment variables."
-            for name in ("boto3", "botocore"):
-                logging.getLogger(name).setLevel(logging.WARNING)
-            # Short timeouts: a request should fail over to the copy in memory
-            # well inside the function's own 15 seconds.
-            config = Config(connect_timeout=1, read_timeout=2, retries={"max_attempts": 3, "mode": "standard"})
-            self._client = boto3.client("dynamodb", config=config)
+            self._client = dynamo_client()
         return self._client
+
+
+_shared_client = None
+
+
+def dynamo_client():
+    """The DynamoDB client of this copy of the function, made on first use and
+    shared by both tables."""
+    global _shared_client
+    if _shared_client is None:
+        import boto3  # provided by the Lambda runtime
+        from botocore.config import Config
+
+        # Each function writes one JSON line per run. botocore would add its
+        # own at INFO, such as "Found credentials in environment variables."
+        for name in ("boto3", "botocore"):
+            logging.getLogger(name).setLevel(logging.WARNING)
+        # Short timeouts: a request should fail over to the copy in memory
+        # well inside the function's own 15 seconds.
+        config = Config(connect_timeout=1, read_timeout=2, retries={"max_attempts": 3, "mode": "standard"})
+        _shared_client = boto3.client("dynamodb", config=config)
+    return _shared_client
 
 
 def _key(key: str) -> dict:

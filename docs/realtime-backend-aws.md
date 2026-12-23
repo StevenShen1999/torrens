@@ -4,7 +4,9 @@
 
 **What changed.** This document first recommended design (d), the on-demand function with no poller, and that was built and deployed on 23 December 2026. The user then chose design (b), with a public App Store release in mind: the publisher should see one steady poller however many people use the app. Design (b) is now built on top of (d), which stays selectable.
 
-**What is still open.** Design (b) was deployed on 23 December 2026 and works. The account's concurrency quota is 10, so Lambda refuses any flood guard until the quota is raised [41]; until then a flood could cost about US$58 a day.
+**Added since.** The poller also records how late each trip ran at each stop, in a second table kept for a year. Recording was deployed on 23 December 2026 and works. The reader serves it as a summary at `/v1/history` and day by day at `/v1/history/detail`; those two routes are built and not yet deployed. See [Delay history](#delay-history).
+
+**What is still open.** Design (b) was deployed on 23 December 2026 and works. The account's concurrency quota is 10, so Lambda refuses any flood guard until the quota is raised [41]; until then a flood could cost about US$77 a day.
 
 **Status.** The research below was written before anything was built, and every source was read on 23 December 2026. Numbers in square brackets refer to [Sources](#sources). `[unverified]` marks what I could not confirm; the full list is at the end. The built design, its table layout, its measured numbers and how to deploy it are in [`backend/README.md`](../backend/README.md).
 
@@ -36,6 +38,35 @@ phone -> function URL -> reader -> table
 | Age of a prediction | The publisher's own 0 to 60 s, plus up to about 70 s in the table and the reader's memory. Deployed, one request saw a feed 71 s old. |
 
 The HTTP contract is the one design (d) served: `/v1/predictions`, `/v1/vehicles` and `/v1/alerts`, described in `backend/README.md`. The sketch that stood here, with a `stop` parameter, was replaced before the first deployment.
+
+## Delay history
+
+**Decision.** The poller records, for every trip and every stop it sees pass, the last predicted arrival minus the timetabled arrival, and keeps it for 365 days. It is a last prediction, not a confirmed arrival: the feed never says a vehicle arrived.
+
+`poll k, poll k+1 -> stops that left a trip's list -> delay against the timetable -> one item per trip per day`
+
+| Part | Job |
+|---|---|
+| Recorder | "Decide which predictions were arrivals." A stop that left the list counts if its last prediction was at most 120 s after the poll that listed it. |
+| Timetable | "Say when each trip is due at each stop." This project's own published bundle, downloaded and checked against its manifest. |
+| History table | "Keep one item per trip per service day for a year." Key: trip id, then service day. |
+| `/v1/history` | "Say how late up to 16 trips usually run at each stop." For each stop: days observed, mean, median, days 180 s or more late. |
+| `/v1/history/detail` | "Give one trip's last 1 to 28 days, day by day." One query. |
+
+| Measured | |
+|---|---|
+| Agreement with an independent script on nine real polls | 2,593 of 2,593 delays identical |
+| A typical trip's item (36 stops) | 242 bytes; the longest (178 stops) 922 bytes |
+| Write units | 1 a finished trip; 14 a poll for the state carried between polls |
+| A year of storage | 1.11 GB as billed, of the free 25 GB |
+| Both tables, provisioned | 20 read and 15 write units of the free 25 and 25 |
+| Cost | US$0 |
+
+**Tradeoffs.**
+
+- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs up to six hours of history, until the next bundle is released.
+- Stops that passed before the poller first saw a trip are not recorded.
+- The history was first served day by day for up to 20 trips, and one answer could reach 3.6 MB. It is now a summary of at most 16 trips (70 KB at most) and a one-trip detail (75 KB at most). These are still the largest answers the backend gives, so the worst day of a flood at a guard of 1 is about US$8, against US$6 for the live routes alone. The details and the other numbers are in `backend/README.md`.
 
 ## Design comparison
 
@@ -184,7 +215,7 @@ A plain schedule cannot do it: EventBridge Scheduler fires at most once a minute
 | DynamoDB in on-demand mode | US$2.54 a month for the poller's writes | Provisioned mode, 25 units or fewer [18] |
 | Per-stop or per-route files | US$39 to US$1,439 a month | One snapshot, or shards by trip |
 | API Gateway | US$1.29 per million; no always-free allowance [19] | Function URL |
-| Someone floods the public URL | About US$6 a day at the built default of ten requests a second, mostly data out at US$0.114 per GB: the largest answer is 51 KB. About US$58 a day as deployed, with no guard. | Reserved concurrency caps a function URL at ten requests a second per unit; zero switches it off [12] |
+| Someone floods the public URL | About US$8 a day at the built default of ten requests a second, mostly data out at US$0.114 per GB: the largest answers are 70 to 75 KB. About US$77 a day as deployed, with no guard. | Reserved concurrency caps a function URL at ten requests a second per unit; zero switches it off [12] |
 | Provisioned concurrency or SnapStart | Billed, and provisioned concurrency loses the free tier [9][40] | Leave both off |
 | Small extras | Route 53 zone US$0.50, Secrets Manager secret US$0.40, KMS key US$1 a month | Use none; the feed needs no key |
 | Credit-earning activities | Most spend credits [2] | Do only the ones the design needs |

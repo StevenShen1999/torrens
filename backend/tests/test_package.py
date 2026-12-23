@@ -24,14 +24,18 @@ class PackageTests(unittest.TestCase):
             [
                 "index.py",
                 "torrens_realtime/__init__.py",
+                "torrens_realtime/adelaide.py",
                 "torrens_realtime/api.py",
                 "torrens_realtime/feeds.py",
                 "torrens_realtime/gtfsrt.py",
+                "torrens_realtime/history.py",
                 "torrens_realtime/plaintext.py",
                 "torrens_realtime/poller.py",
+                "torrens_realtime/recorder.py",
                 "torrens_realtime/shapes.py",
                 "torrens_realtime/store.py",
                 "torrens_realtime/stored.py",
+                "torrens_realtime/timetable.py",
                 "torrens_realtime/upstream.py",
             ],
         )

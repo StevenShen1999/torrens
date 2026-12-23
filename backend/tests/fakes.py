@@ -28,9 +28,9 @@ class FakeUpstream:
 
     def __call__(self, url: str) -> bytes:
         self.calls.append(url)
-        body = self.bodies[url]
-        if isinstance(body, Exception):
-            raise body
+        body = self.bodies.get(url, OSError("HTTP Error 404: Not Found"))
+        if body is None or isinstance(body, Exception):
+            raise body or OSError("nothing is set for this address")
         return body
 
     @property
@@ -132,3 +132,48 @@ def stored_api(store: MemoryStore, upstream: FakeUpstream, clock: FakeClock) -> 
 def poll_once(store: MemoryStore, upstream: FakeUpstream, clock: FakeClock) -> dict[str, str]:
     """The first run of a new poller copy: it stores every feed it can fetch."""
     return Poller(upstream, clock, store).run()
+
+
+class MemoryHistory:
+    """The HistoryStore interface in memory. It counts what is asked of it and
+    can be told to fail."""
+
+    def __init__(self):
+        self.records: dict[tuple[str, int], object] = {}
+        self.adds: list[tuple[str, int]] = []
+        self.gets: list[tuple[str, int]] = []
+        self.replaces: list[tuple[str, int]] = []
+        self.queries: list[tuple[str, int]] = []
+        self.fail = False
+
+    def add(self, record) -> bool:
+        self.adds.append((record.trip_id, record.day))
+        self._check()
+        if (record.trip_id, record.day) in self.records:
+            return False
+        self.records[(record.trip_id, record.day)] = record
+        return True
+
+    def get(self, trip_id: str, day: int):
+        self.gets.append((trip_id, day))
+        self._check()
+        return self.records.get((trip_id, day))
+
+    def replace(self, record) -> None:
+        self.replaces.append((record.trip_id, record.day))
+        self._check()
+        self.records[(record.trip_id, record.day)] = record
+
+    def since(self, trip_id: str, first_day: int) -> list:
+        self.queries.append((trip_id, first_day))
+        self._check()
+        found = [record for (trip, day), record in self.records.items() if trip == trip_id and day >= first_day]
+        return sorted(found, key=lambda record: -record.day)
+
+    def _check(self) -> None:
+        if self.fail:
+            raise StoreError("the history table is not answering")
+
+    def delays(self, trip_id: str, day: int) -> dict[int, int]:
+        """seq -> delay of one stored record."""
+        return {seq: delay for seq, (_, delay) in self.records[(trip_id, day)].stops.items()}

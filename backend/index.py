@@ -12,6 +12,9 @@ The reader gets its feeds in the way TORRENS_MODE says:
     poller     from the table the poller fills (needs TORRENS_TABLE)
     on-demand  from upstream, fetched when a request needs them (the default)
     off        not at all: every request is answered 503
+
+With TORRENS_HISTORY_TABLE set, the poller records how late trips run and the
+reader serves it. Without it neither happens.
 """
 
 import base64
@@ -25,12 +28,16 @@ from typing import Callable
 
 from torrens_realtime.api import Api, Response
 from torrens_realtime.feeds import OnDemandFeeds
-from torrens_realtime.poller import Poller
+from torrens_realtime.history import DynamoHistory, HistoryReader
+from torrens_realtime.poller import History, Poller
+from torrens_realtime.recorder import Recorder
 from torrens_realtime.store import DynamoStore
 from torrens_realtime.stored import POLL_SECONDS, StoredFeeds
+from torrens_realtime.timetable import TimetableSource, bundle_fetcher
 from torrens_realtime.upstream import http_fetch
 
 MODES = ("poller", "on-demand", "off")
+FEEDS = ("trip_updates", "service_alerts", "version")
 
 BASE_HEADERS = {
     "Content-Type": "application/json; charset=utf-8",
@@ -103,17 +110,30 @@ class SwitchedOff:
         return Response(503, {"error": "the service is switched off"}, {}, {})
 
 
-def make_api(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore):
+def make_api(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, history_for=DynamoHistory):
     """The API for the mode the environment asks for. An unknown mode is an
     error at start-up, not a guess."""
     mode = environ.get("TORRENS_MODE", "on-demand")
-    if mode == "on-demand":
-        return Api(OnDemandFeeds(fetch, clock))
-    if mode == "poller":
-        return Api(StoredFeeds(store_for(environ["TORRENS_TABLE"]), fetch, clock))
     if mode == "off":
         return SwitchedOff()
+    table = environ.get("TORRENS_HISTORY_TABLE")
+    history = HistoryReader(history_for(table), clock) if table else None
+    if mode == "on-demand":
+        return Api(OnDemandFeeds(fetch, clock), history)
+    if mode == "poller":
+        return Api(StoredFeeds(store_for(environ["TORRENS_TABLE"]), fetch, clock), history)
     raise ValueError(f"TORRENS_MODE must be one of {', '.join(MODES)}")
+
+
+def make_poller(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, history_for=DynamoHistory, fetch_bundle=None):
+    """The poller, with the recorder if the environment names a history table."""
+    store = store_for(environ["TORRENS_TABLE"])
+    table = environ.get("TORRENS_HISTORY_TABLE")
+    history = None
+    if table:
+        timetables = TimetableSource(fetch, clock, fetch_bundle or bundle_fetcher(fetch))
+        history = History(timetables, Recorder(history_for(table)), store, clock)
+    return Poller(fetch, clock, store, history)
 
 
 _SCHEDULED = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):\d\d(?:\.\d+)?Z")
@@ -143,7 +163,11 @@ def make_poll(poller: Poller, log: Callable[[str], None] = print, timer: Callabl
             report = poller.run(minute)
         except Exception as error:  # a bug must not print a traceback full of feed data
             report = {"error": type(error).__name__}
-        failed = any(result not in ("stored", "skipped", "older copy") for result in report.values())
+        failed = any(
+            (name in FEEDS and result not in ("stored", "skipped", "older copy"))
+            or (name in ("history", "error") and (name == "error" or str(result).startswith("failed")))
+            for name, result in report.items()
+        )
         line = {"level": "ERROR" if failed else "INFO", "poll": minute, "ms": round((timer() - started) * 1000), **report}
         log(json.dumps(line, separators=(",", ":")))
         return report
@@ -158,7 +182,7 @@ def poll(event, context):
     # Built on the first run, so the reader never pays for it.
     global _poll
     if _poll is None:
-        _poll = make_poll(Poller(http_fetch, time.time, DynamoStore(os.environ["TORRENS_TABLE"])))
+        _poll = make_poll(make_poller(os.environ))
     return _poll(event, context)
 
 

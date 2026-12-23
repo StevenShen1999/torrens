@@ -223,6 +223,11 @@ class OwnClientTests(unittest.TestCase):
             logger = logging.getLogger(name)
             self.addCleanup(logger.setLevel, logger.level)
             logger.setLevel(logging.NOTSET)
+        # Each test starts as a new copy of the function, with no client made yet.
+        import torrens_realtime.store as store_module
+
+        self.addCleanup(setattr, store_module, "_shared_client", None)
+        store_module._shared_client = None
 
     def test_makes_one_client_on_first_use_with_short_timeouts(self):
         store = DynamoStore("feeds-table")

@@ -171,15 +171,15 @@ def parse_version(body: bytes) -> int:
     return int(text)
 
 
-def http_fetch(url: str) -> bytes:
+def http_fetch(url: str, limit: int = MAX_BODY_BYTES, timeout: float = FETCH_TIMEOUT_SECONDS) -> bytes:
     """Fetches a URL over HTTPS. Raises OSError on any failure, including a body
-    larger than MAX_BODY_BYTES."""
+    larger than `limit`."""
     request = urllib.request.Request(url, headers={"User-Agent": "torrens-realtime/1"})
     try:
-        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
-            body = response.read(MAX_BODY_BYTES + 1)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(limit + 1)
     except http.client.HTTPException as error:
         raise OSError(f"{type(error).__name__} from {url}") from error
-    if len(body) > MAX_BODY_BYTES:
-        raise OSError(f"{url} returned more than {MAX_BODY_BYTES} bytes")
+    if len(body) > limit:
+        raise OSError(f"{url} returned more than {limit} bytes")
     return body

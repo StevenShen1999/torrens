@@ -5,13 +5,16 @@ fetches, and the poller shapes what it stores. So an answer is the same
 whichever way the feed came.
 """
 
+import math
 import re
+import statistics
 import struct
 
 from .gtfsrt import Alert, AlertFeed, StopTime, TripUpdate, Vehicle, VehicleFeed
 from .plaintext import to_plain_text
 
 MAX_DESCRIPTION_CHARS = 4000
+LATE_SECONDS = 180  # a stop this late or later counts as a late day in a history summary
 
 _STOP_ID = re.compile(r"[0-9]{1,18}")
 
@@ -83,6 +86,51 @@ def alert(one: Alert) -> dict:
 
 def alerts(feed: AlertFeed) -> list[dict]:
     return [alert(one) for one in feed.alerts]
+
+
+def history_summary(records: list) -> dict:
+    """How late a trip usually runs at each stop, from its records
+    (history.DayRecord) for the days asked about.
+
+    A stop is a list of six numbers, to keep the answer small:
+
+        [seq, stop, n, mean, median, late]
+
+        seq     the bundle's 0-based stop sequence
+        stop    the stop id
+        n       the days this stop has a recorded delay
+        mean    the mean delay, in whole seconds; negative is early
+        median  the median delay, in whole seconds
+        late    the days it was 180 s or more late
+
+    Stops come in seq order. If a new static version changed which stop a
+    trip calls at in some position, both stops are listed for that position.
+    """
+    delays: dict[tuple[int, int], list[int]] = {}
+    for record in records:
+        for seq, (stop_id, delay) in record.stops.items():
+            delays.setdefault((seq, stop_id), []).append(delay)
+    stops = []
+    for (seq, stop_id), seen in sorted(delays.items()):
+        late = sum(1 for delay in seen if delay >= LATE_SECONDS)
+        stops.append([seq, stop_id, len(seen), _whole(statistics.fmean(seen)), _whole(statistics.median(seen)), late])
+    return {"n": len(records), "stops": stops}
+
+
+def history_day(record) -> dict:
+    """One service day of a trip's history (history.DayRecord), as served.
+    A stop is [seq, stop, delay]."""
+    return {
+        "day": record.day,
+        "feed": record.feed,
+        "route": record.route,
+        "stops": [[seq, stop_id, delay] for seq, (stop_id, delay) in sorted(record.stops.items())],
+    }
+
+
+def _whole(seconds: float) -> int:
+    """The nearest whole second; a half goes away from zero, whatever its sign."""
+    return int(math.floor(abs(seconds) + 0.5)) * (1 if seconds >= 0 else -1)
 
 
 def _join_split(periods: tuple[tuple[int | None, int | None], ...]) -> list[tuple[int | None, int | None]]:

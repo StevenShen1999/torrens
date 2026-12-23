@@ -112,6 +112,8 @@ class TemplateTests(unittest.TestCase):
                     # Only the two items the positions lease needs.
                     "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [VEHICLES_KEY, VEHICLES_LEASE_KEY]}},
                 },
+                # The history: read only, and only by query.
+                {"Effect": "Allow", "Action": "dynamodb:Query", "Resource": {"Fn::GetAtt": ["HistoryTable", "Arn"]}},
             ],
         )
 
@@ -129,8 +131,64 @@ class TemplateTests(unittest.TestCase):
                     "Action": ["dynamodb:PutItem", "dynamodb:BatchWriteItem"],
                     "Resource": {"Fn::GetAtt": ["Table", "Arn"]},
                 },
+                # A new copy of the poller reads what the last one left: its state and its last poll.
+                {
+                    "Effect": "Allow",
+                    "Action": ["dynamodb:GetItem", "dynamodb:BatchGetItem"],
+                    "Resource": {"Fn::GetAtt": ["Table", "Arn"]},
+                },
+                # The history: write a trip, and read one back to merge a trip that reappeared.
+                {
+                    "Effect": "Allow",
+                    "Action": ["dynamodb:PutItem", "dynamodb:GetItem"],
+                    "Resource": {"Fn::GetAtt": ["HistoryTable", "Arn"]},
+                },
             ],
         )
+
+    def test_the_reader_cannot_write_the_history(self):
+        on_history = [s for s in self.statements("Role") if s["Resource"] == {"Fn::GetAtt": ["HistoryTable", "Arn"]}]
+
+        self.assertEqual([s["Action"] for s in on_history], ["dynamodb:Query"])
+
+    def test_the_history_table(self):
+        table = self.resources["HistoryTable"]["Properties"]
+
+        self.assertEqual(table["BillingMode"], "PROVISIONED")
+        # One trip, the last N days: one query on this key, newest day first.
+        self.assertEqual(
+            table["KeySchema"], [{"AttributeName": "trip", "KeyType": "HASH"}, {"AttributeName": "day", "KeyType": "RANGE"}]
+        )
+        self.assertEqual(
+            table["AttributeDefinitions"],
+            [{"AttributeName": "trip", "AttributeType": "S"}, {"AttributeName": "day", "AttributeType": "N"}],
+        )
+        self.assertEqual(table["TimeToLiveSpecification"], {"AttributeName": "expires", "Enabled": True})
+        self.assertEqual(
+            table["ProvisionedThroughput"],
+            {"ReadCapacityUnits": {"Ref": "HistoryReadUnits"}, "WriteCapacityUnits": {"Ref": "HistoryWriteUnits"}},
+        )
+        for extra in ("GlobalSecondaryIndexes", "LocalSecondaryIndexes", "StreamSpecification"):
+            self.assertNotIn(extra, table)
+        # A year of records outlives a deleted stack.
+        self.assertEqual(self.resources["HistoryTable"]["DeletionPolicy"], "Retain")
+
+    def test_both_tables_together_stay_inside_the_free_25_and_25(self):
+        parameters = self.template["Parameters"]
+        reads = parameters["TableReadUnits"]["Default"] + parameters["HistoryReadUnits"]["Default"]
+        writes = parameters["TableWriteUnits"]["Default"] + parameters["HistoryWriteUnits"]["Default"]
+
+        self.assertEqual((reads, writes), (20, 15))
+        self.assertLessEqual(reads, 25)
+        self.assertLessEqual(writes, 25)
+        # And no choice of the parameters can leave it.
+        self.assertLessEqual(parameters["TableReadUnits"]["Default"] + parameters["HistoryReadUnits"]["MaxValue"], 25)
+        self.assertLessEqual(parameters["TableWriteUnits"]["Default"] + parameters["HistoryWriteUnits"]["MaxValue"], 25)
+
+    def test_both_functions_are_told_the_history_table(self):
+        for function in ("Function", "PollerFunction"):
+            variables = self.resources[function]["Properties"]["Environment"]["Variables"]
+            self.assertEqual(variables["TORRENS_HISTORY_TABLE"], {"Ref": "HistoryTable"})
 
     def test_the_schedule_may_start_the_poller_and_nothing_else(self):
         role = self.resources["SchedulerRole"]["Properties"]
@@ -178,7 +236,8 @@ class TemplateTests(unittest.TestCase):
 
     def test_the_reader_is_told_its_mode_and_its_table(self):
         self.assertEqual(
-            self.function["Environment"], {"Variables": {"TORRENS_MODE": {"Ref": "Mode"}, "TORRENS_TABLE": {"Ref": "Table"}}}
+            self.function["Environment"],
+            {"Variables": {"TORRENS_MODE": {"Ref": "Mode"}, "TORRENS_TABLE": {"Ref": "Table"}, "TORRENS_HISTORY_TABLE": {"Ref": "HistoryTable"}}},
         )
         mode = self.template["Parameters"]["Mode"]
         self.assertEqual(mode["Default"], "poller")
@@ -207,7 +266,10 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual((poller["Runtime"], poller["Architectures"], poller["MemorySize"]), ("python3.14", ["arm64"], 512))
         self.assertEqual(poller["Handler"], "index.poll")
         self.assertTrue(callable(index.poll))
-        self.assertEqual(poller["Environment"], {"Variables": {"TORRENS_TABLE": {"Ref": "Table"}}})
+        self.assertEqual(
+            poller["Environment"], {"Variables": {"TORRENS_TABLE": {"Ref": "Table"}, "TORRENS_HISTORY_TABLE": {"Ref": "HistoryTable"}}}
+        )
+        self.assertLess(poller["Timeout"], 60)  # a run must end before the next one starts
         self.assertEqual(poller["Role"], {"Fn::GetAtt": ["PollerRole", "Arn"]})
         self.assertEqual(poller["LoggingConfig"]["LogGroup"], {"Ref": "PollerLogGroup"})
         self.assertEqual(self.resources["PollerLogGroup"]["Properties"]["RetentionInDays"], 14)
@@ -251,6 +313,7 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(
             types,
             [
+                "AWS::DynamoDB::Table",
                 "AWS::DynamoDB::Table",
                 "AWS::IAM::Role",
                 "AWS::IAM::Role",

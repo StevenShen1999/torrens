@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Torrens real-time backend: a reader behind a public function URL, a poller on a one-minute schedule and the table between them. The stack creates each function with placeholder code; deploy.sh then uploads the real code.",
+  "Description": "Torrens real-time backend: a reader behind a public function URL, a poller on a one-minute schedule, the feed table between them and the history table the poller fills. The stack creates each function with placeholder code; deploy.sh then uploads the real code.",
   "Parameters": {
     "FunctionName": {
       "Type": "String",
@@ -48,6 +48,20 @@
       "MinValue": 1,
       "MaxValue": 25,
       "Description": "Provisioned write units a second for the feed table. An account's always-free allowance is 25 across all its tables."
+    },
+    "HistoryReadUnits": {
+      "Type": "Number",
+      "Default": 10,
+      "MinValue": 1,
+      "MaxValue": 15,
+      "Description": "Provisioned read units a second for the history table. With the feed table's units this must stay inside the account's always-free 25."
+    },
+    "HistoryWriteUnits": {
+      "Type": "Number",
+      "Default": 5,
+      "MinValue": 1,
+      "MaxValue": 15,
+      "Description": "Provisioned write units a second for the history table. With the feed table's units this must stay inside the account's always-free 25."
     }
   },
   "Conditions": {
@@ -159,6 +173,24 @@
                 }
               ]
             }
+          },
+          {
+            "PolicyName": "read-history",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "dynamodb:Query",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "HistoryTable",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
           }
         ]
       }
@@ -214,6 +246,9 @@
             },
             "TORRENS_TABLE": {
               "Ref": "Table"
+            },
+            "TORRENS_HISTORY_TABLE": {
+              "Ref": "HistoryTable"
             }
           }
         }
@@ -349,6 +384,40 @@
                       "Arn"
                     ]
                   }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem",
+                    "dynamodb:BatchGetItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Table",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "write-history",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:PutItem",
+                    "dynamodb:GetItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "HistoryTable",
+                      "Arn"
+                    ]
+                  }
                 }
               ]
             }
@@ -362,14 +431,14 @@
         "FunctionName": {
           "Fn::Sub": "${FunctionName}-poller"
         },
-        "Description": "Stores the latest copy of the publisher's real-time feeds, once a minute.",
+        "Description": "Stores the latest copy of the publisher's real-time feeds once a minute, and records how late trips ran.",
         "Runtime": "python3.14",
         "Architectures": [
           "arm64"
         ],
         "Handler": "index.poll",
         "MemorySize": 512,
-        "Timeout": 30,
+        "Timeout": 50,
         "Role": {
           "Fn::GetAtt": [
             "PollerRole",
@@ -390,6 +459,9 @@
           "Variables": {
             "TORRENS_TABLE": {
               "Ref": "Table"
+            },
+            "TORRENS_HISTORY_TABLE": {
+              "Ref": "HistoryTable"
             }
           }
         },
@@ -480,6 +552,49 @@
           }
         }
       }
+    },
+    "HistoryTable": {
+      "Type": "AWS::DynamoDB::Table",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "TableName": {
+          "Fn::Sub": "${FunctionName}-history"
+        },
+        "BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {
+          "ReadCapacityUnits": {
+            "Ref": "HistoryReadUnits"
+          },
+          "WriteCapacityUnits": {
+            "Ref": "HistoryWriteUnits"
+          }
+        },
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "trip",
+            "AttributeType": "S"
+          },
+          {
+            "AttributeName": "day",
+            "AttributeType": "N"
+          }
+        ],
+        "KeySchema": [
+          {
+            "AttributeName": "trip",
+            "KeyType": "HASH"
+          },
+          {
+            "AttributeName": "day",
+            "KeyType": "RANGE"
+          }
+        ],
+        "TimeToLiveSpecification": {
+          "AttributeName": "expires",
+          "Enabled": true
+        }
+      }
     }
   },
   "Outputs": {
@@ -508,6 +623,12 @@
       "Description": "The table that holds the latest copy of each feed.",
       "Value": {
         "Ref": "Table"
+      }
+    },
+    "HistoryTableName": {
+      "Description": "The table that holds how late each trip ran, for a year.",
+      "Value": {
+        "Ref": "HistoryTable"
       }
     }
   }

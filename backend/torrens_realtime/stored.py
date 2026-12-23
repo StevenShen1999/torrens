@@ -8,8 +8,9 @@ The table holds the latest copy of each feed, already decoded and shaped:
     vehicle_positions.lease  who may fetch positions from upstream right now
     trip_updates.32.00 ...   predictions, split into 32 shards by trip id
     trip_updates.32.31
+    history.state            the delays held for trips still running
 
-Each body is gzip-compressed JSON. A request for a few trips reads only the
+Each body but the last is gzip-compressed JSON. A request for a few trips reads only the
 shards those trips fall in.
 """
 
@@ -36,6 +37,7 @@ VERSION_KEY = "version"
 ALERTS_KEY = "service_alerts"
 VEHICLES_KEY = "vehicle_positions"
 VEHICLES_LEASE_KEY = "vehicle_positions.lease"
+HISTORY_STATE_KEY = "history.state"  # what the recorder carries between polls (recorder.py)
 
 # The shard count is part of the key, so a reader and a poller that disagree
 # about it never read each other's shards as if they were their own.
