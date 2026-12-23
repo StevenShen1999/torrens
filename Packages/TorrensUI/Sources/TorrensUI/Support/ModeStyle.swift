@@ -43,6 +43,8 @@ enum Symbol: String, CaseIterable {
     case leaveCollection = "folder.badge.minus"
     case rename = "pencil"
     case more = "ellipsis.circle"
+    /// A row that opens a list of its own.
+    case disclose = "chevron.right"
 }
 
 extension Mode {

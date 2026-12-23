@@ -59,9 +59,14 @@ actor CallLog {
     private(set) var searches: [String] = []
     private(set) var departureRequests: [DepartureRequest] = []
     private(set) var journeyRequests: [JourneyRequest] = []
+    private(set) var lineRequests: [String] = []
 
     func record(search text: String) {
         searches.append(text)
+    }
+
+    func record(line routeID: String) {
+        lineRequests.append(routeID)
     }
 
     func record(_ request: DepartureRequest) {
@@ -95,6 +100,10 @@ struct FakeTimetable: TimetableQuerying {
     var journeyList: [Journey]?
     /// Returned for every leg when set.
     var pathPoints: [Coordinate]?
+    /// Returned for every line search when set.
+    var lineList: [RouteInfo]?
+    /// Returned as the stops of every line when set.
+    var lineStops: [LineDirection]?
     /// Holds journey searches back while it is closed.
     var journeyGate: SearchGate?
     let log = CallLog()
@@ -108,6 +117,17 @@ struct FakeTimetable: TimetableQuerying {
     func searchPlaces(matching text: String, limit: Int) async throws -> [Place] {
         await log.record(search: text)
         return try await base.searchPlaces(matching: text, limit: limit)
+    }
+
+    func searchRoutes(matching text: String, limit: Int) async throws -> [RouteInfo] {
+        if let lineList { return Array(lineList.prefix(limit)) }
+        return try await base.searchRoutes(matching: text, limit: limit)
+    }
+
+    func stops(onRoute routeID: String) async throws -> [LineDirection] {
+        await log.record(line: routeID)
+        if let lineStops { return lineStops }
+        return try await base.stops(onRoute: routeID)
     }
 
     func place(id: Int) async throws -> Place? {

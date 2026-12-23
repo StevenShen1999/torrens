@@ -16,6 +16,18 @@ public protocol TimetableQuerying: Sendable {
     /// an empty result.
     func searchPlaces(matching text: String, limit: Int) async throws -> [Place]
 
+    /// Lines whose number or code starts with `text` ("506" finds 506 and
+    /// 506H, "gaw" finds GAW and GAWC), then lines whose name has it
+    /// ("gawler", "outer harbor"). Case and punctuation are ignored. Best
+    /// matches first, at most `limit`.
+    func searchRoutes(matching text: String, limit: Int) async throws -> [RouteInfo]
+
+    /// Every place a line serves, by direction of travel and in the order
+    /// vehicles reach them. A station is listed once, not by platform. A
+    /// line whose two directions serve the same places has one direction
+    /// with an empty headsign. Empty for a route id the timetable lacks.
+    func stops(onRoute routeID: String) async throws -> [LineDirection]
+
     /// The top-level place with this stop id, or `nil` if the timetable no
     /// longer has it. Used to re-check saved trips after an update.
     func place(id: Int) async throws -> Place?

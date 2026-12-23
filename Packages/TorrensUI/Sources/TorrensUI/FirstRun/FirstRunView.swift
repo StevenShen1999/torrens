@@ -1,7 +1,8 @@
 import SwiftUI
 import TorrensCore
 
-/// Shown until a timetable is installed: one explanation and one button.
+/// Shown until a timetable is installed. The download starts by itself, so
+/// there is nothing to tap unless it fails.
 struct FirstRunView: View {
     @State private var model: FirstRunModel
 
@@ -11,7 +12,7 @@ struct FirstRunView: View {
 
     var body: some View {
         // The explanation scrolls only when the text is too large to fit;
-        // the button stays in reach at the bottom either way.
+        // the progress stays in sight at the bottom either way.
         ViewThatFits(in: .vertical) {
             intro
                 .frame(maxHeight: .infinity)
@@ -20,6 +21,7 @@ struct FirstRunView: View {
         .frame(maxWidth: .infinity)
         .safeAreaInset(edge: .bottom) { actions }
         .background(Color(.systemBackground))
+        .task { await model.download() }
     }
 
     private var intro: some View {
@@ -31,12 +33,10 @@ struct FirstRunView: View {
             Text("Torrens")
                 .font(.largeTitle.bold())
                 .accessibilityAddTraits(.isHeader)
-            Text(
-                "Adelaide timetables that work offline. Download the timetable once, about 3 MB, and your saved trips open with or without a connection."
-            )
-            .font(.body)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
+            Text("Adelaide timetables that work offline. Getting the timetable, about 3 MB, takes a moment the first time.")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
         .padding(24)
         .frame(maxWidth: 520)
@@ -45,16 +45,18 @@ struct FirstRunView: View {
     private var actions: some View {
         VStack(spacing: 16) {
             status
-            Button {
-                Task { await model.download() }
-            } label: {
-                Text(buttonTitle)
-                    .frame(maxWidth: .infinity)
+            // Only a download that failed needs a tap.
+            if case .failed = model.phase {
+                Button {
+                    Task { await model.download() }
+                } label: {
+                    Text("Try again")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .accessibilityIdentifier("firstRun.download")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(model.isDownloading || model.phase == .finished)
-            .accessibilityIdentifier("firstRun.download")
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 12)
@@ -63,17 +65,17 @@ struct FirstRunView: View {
         .background(Color(.systemBackground))
     }
 
-    private var buttonTitle: String {
-        if case .failed = model.phase { "Try again" } else { "Download timetable" }
-    }
-
     @ViewBuilder private var status: some View {
         switch model.phase {
         case .ready:
-            EmptyView()
+            // The moment before the download starts.
+            ProgressView(value: 0) {
+                Text("Getting the timetable…")
+            }
+            .font(.subheadline)
         case .downloading(let progress):
             ProgressView(value: progress) {
-                Text("Downloading timetable…")
+                Text("Getting the timetable…")
             }
             .font(.subheadline)
         case .finished:

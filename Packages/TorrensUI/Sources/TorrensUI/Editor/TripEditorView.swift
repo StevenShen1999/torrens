@@ -66,13 +66,9 @@ struct TripEditorView: View {
                     isSearchFocused = true
                 }
             } else {
-                searchField(prompt: "Search stops and stations", identifier: "editor.search")
-                placeButtons(model.originResults) { place in
+                searchField(prompt: "Search stops, suburbs and lines", identifier: "editor.search")
+                searchResults(model.originResults) { place in
                     Task { await model.chooseOrigin(place) }
-                }
-                if model.hasSearched && model.originResults.isEmpty && model.errorMessage == nil {
-                    Text("No stops or stations match.")
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -91,14 +87,10 @@ struct TripEditorView: View {
                         .accessibilityIdentifier("editor.needsChange")
                 }
             } else {
-                searchField(prompt: "Search all stops and stations", identifier: "editor.destinationSearch")
+                searchField(prompt: "Search all stops, suburbs and lines", identifier: "editor.destinationSearch")
                 if model.isSearchingDestinations {
-                    placeButtons(model.destinationResults) { place in
+                    searchResults(model.destinationResults) { place in
                         Task { await model.chooseDestination(place) }
-                    }
-                    if model.hasSearched && model.destinationResults.isEmpty && model.errorMessage == nil {
-                        Text("No stops or stations match.")
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -128,6 +120,90 @@ struct TripEditorView: View {
                     Text("Search to choose anywhere else. The trip will then show journeys with a change.")
                 }
             }
+        }
+    }
+
+    // MARK: Search results
+
+    /// What a search found: stops and lines, or the stops of the line that
+    /// was picked. Lines go first when the text is a line's number or code.
+    @ViewBuilder
+    private func searchResults(_ places: [Place], choose: @escaping (Place) -> Void) -> some View {
+        if let line = model.openLine {
+            lineStops(line, choose: choose)
+        } else {
+            if model.linesComeFirst { lineButtons }
+            placeButtons(places, choose: choose)
+            if !model.linesComeFirst { lineButtons }
+            if model.foundNothing {
+                Text("No stops, stations or lines match.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// The lines a search found. Tapping one lists its stops.
+    private var lineButtons: some View {
+        ForEach(model.lineResults) { route in
+            Button {
+                isSearchFocused = false
+                Task { await model.open(route) }
+            } label: {
+                HStack(spacing: 10) {
+                    RouteBadge(route: route)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(route.longName.isEmpty ? route.mode.label : route.longName)
+                            .foregroundStyle(.primary)
+                        Text("\(route.mode.label) line · show its stops")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(.disclose)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(.tertiaryLabel))
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(route.mode.label) line \(route.shortName), \(route.longName)")
+                .accessibilityHint("Shows the stops on this line")
+            }
+            .tint(.primary)
+            .accessibilityIdentifier("editor.line.\(route.id)")
+        }
+    }
+
+    /// The stops of the line that was picked, by direction of travel, with
+    /// a way back to the search results.
+    @ViewBuilder
+    private func lineStops(_ line: TripEditorModel.OpenLine, choose: @escaping (Place) -> Void) -> some View {
+        HStack(spacing: 10) {
+            RouteBadge(route: line.route)
+            Text(line.route.longName.isEmpty ? "Stops on this line" : line.route.longName)
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Back") { model.closeLine() }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .accessibilityLabel("Back to search results")
+                .accessibilityIdentifier("editor.line.close")
+        }
+        if line.isLoading {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+        } else if model.openLineDirections.isEmpty {
+            Text("This line has no stops to choose here.")
+                .foregroundStyle(.secondary)
+        }
+        ForEach(model.openLineDirections) { direction in
+            if !direction.headsign.isEmpty {
+                Text("Towards \(direction.headsign)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            placeButtons(direction.stops, choose: choose)
         }
     }
 

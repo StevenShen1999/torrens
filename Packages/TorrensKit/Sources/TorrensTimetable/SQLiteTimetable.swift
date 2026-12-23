@@ -14,6 +14,8 @@ public actor SQLiteTimetable: TimetableQuerying {
     var geometryCache: GeometryCache?
     /// The places search reads. Filled by the first search.
     var placeIndex: PlaceIndex?
+    /// The lines search reads. Filled by the first search.
+    var lineIndex: LineIndex?
 
     /// How many service days `departures` searches, counting from the Adelaide
     /// date of `after`. The service day before it is always searched as well.
@@ -85,6 +87,77 @@ public actor SQLiteTimetable: TimetableQuerying {
         let index = PlaceIndex(entries: places.map { PlaceIndex.Entry(place: $0, codes: codes[$0.id] ?? []) })
         placeIndex = index
         return index
+    }
+
+    // MARK: Lines
+
+    public func searchRoutes(matching text: String, limit: Int) async throws -> [RouteInfo] {
+        guard text.utf8.count <= Self.longestQuery, limit > 0 else { return [] }
+        return try loadLineIndex().search(text, limit: limit)
+    }
+
+    /// The lines search reads, loaded on the first search and kept.
+    private func loadLineIndex() throws -> LineIndex {
+        if let lineIndex { return lineIndex }
+        let sql = "SELECT \(Self.routeColumns) FROM route r ORDER BY r.short COLLATE \(NameOrder.collationName), r.gtfs_id"
+        let index = LineIndex(entries: try database.rows(sql, []) { LineIndex.Entry(route: Self.route($0, at: 0)) })
+        lineIndex = index
+        return index
+    }
+
+    public func stops(onRoute routeID: String) async throws -> [LineDirection] {
+        // The line's patterns, by direction: the one with the most stops
+        // first, as it sets the order the others are fitted into.
+        let patternSQL = """
+            SELECT t.direction, t.pattern, COUNT(*), (SELECT COUNT(*) FROM pattern_stop ps WHERE ps.pattern_id = t.pattern) AS stops
+            FROM trip t JOIN route r ON r.id = t.route
+            WHERE r.gtfs_id = ?1
+            GROUP BY t.direction, t.pattern
+            ORDER BY t.direction, stops DESC, COUNT(*) DESC, t.pattern
+            """
+        let patterns = try database.rows(patternSQL, [.text(routeID)]) { (direction: $0.int(0), pattern: $0.int(1)) }
+        guard !patterns.isEmpty else { return [] }
+        // Where each direction is heading: what most trips of its longest
+        // pattern say, as the trips of a short working name a nearer place.
+        let headsignSQL = """
+            SELECT h.text
+            FROM trip t JOIN route r ON r.id = t.route JOIN headsign h ON h.id = t.headsign
+            WHERE r.gtfs_id = ?1 AND t.pattern = ?2
+            GROUP BY h.text
+            ORDER BY COUNT(*) DESC, h.text
+            LIMIT 1
+            """
+        var headsigns: [Int: String] = [:]
+        for item in patterns where headsigns[item.direction] == nil {
+            headsigns[item.direction] = try database.rows(headsignSQL, [.text(routeID), .int(item.pattern)]) { $0.text(0) }.first ?? ""
+        }
+        // A station stands for its platforms, and a place nothing calls at
+        // is not there to choose.
+        let stopSQL = """
+            SELECT p.id, p.name, p.descr, p.code, p.is_station, p.modes
+            FROM pattern_stop ps JOIN stop s ON s.id = ps.stop_id JOIN stop p ON p.id = IFNULL(s.parent, s.id)
+            WHERE ps.pattern_id = ?1 AND p.modes <> 0
+            ORDER BY ps.seq
+            """
+        var places: [Int: Place] = [:]
+        var directions: [LineDirection] = []
+        var order: [Int] = []
+        for direction in patterns.map(\.direction) where !order.contains(direction) { order.append(direction) }
+        for direction in order {
+            var lists: [[Int]] = []
+            for item in patterns where item.direction == direction {
+                let stops = try database.rows(stopSQL, [.int(item.pattern)]) { Self.place($0, at: 0) }
+                for place in stops { places[place.id] = place }
+                lists.append(stops.map(\.id))
+            }
+            let stops = LineOrder.merged(lists).compactMap { places[$0] }
+            if !stops.isEmpty { directions.append(LineDirection(headsign: headsigns[direction] ?? "", stops: stops)) }
+        }
+        // A train line's two directions serve the same stations: once is enough.
+        if directions.count == 2, Set(directions[0].stops.map(\.id)) == Set(directions[1].stops.map(\.id)) {
+            return [LineDirection(headsign: "", stops: directions[0].stops)]
+        }
+        return directions
     }
 
     public func place(id: Int) async throws -> Place? {

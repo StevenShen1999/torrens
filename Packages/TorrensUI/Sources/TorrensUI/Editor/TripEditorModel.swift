@@ -16,10 +16,23 @@ final class TripEditorModel {
         case review
     }
 
+    /// A line whose stops are listed in place of the search results.
+    struct OpenLine: Equatable {
+        var route: RouteInfo
+        /// Empty until the stops are loaded.
+        var directions: [LineDirection] = []
+        var isLoading = true
+    }
+
     /// The text in the search field: the origin search in the first step, the
     /// destination search in the second.
     private(set) var searchText = ""
     private(set) var originResults: [Place] = []
+    /// The lines matching the search text, in either step: by number or
+    /// code ("506", "GAWC") or by name ("Gawler").
+    private(set) var lineResults: [RouteInfo] = []
+    /// The line picked from `lineResults`, with its stops to choose from.
+    private(set) var openLine: OpenLine?
     /// `true` once a search for the current text has come back.
     private(set) var hasSearched = false
     private(set) var origin: Place?
@@ -46,6 +59,8 @@ final class TripEditorModel {
     private var routesLoaded = false
 
     static let searchLimit = 30
+    /// How many lines a search lists.
+    static let lineLimit = 5
 
     init(
         timetable: any TimetableQuerying,
@@ -82,6 +97,35 @@ final class TripEditorModel {
 
     private var query: String { searchText.trimmingCharacters(in: .whitespaces) }
 
+    /// `true` when the text is the start of a line's number or code, so that
+    /// lines are what was meant and go above the stops: "506", "gawc".
+    /// Text that only matches a line's name ("gawler") lists the stops first.
+    var linesComeFirst: Bool {
+        let typed = Self.code(query)
+        guard !typed.isEmpty, let first = lineResults.first else { return false }
+        return Self.code(first.shortName).hasPrefix(typed)
+    }
+
+    /// The open line's stops as they can be chosen: without the origin in
+    /// the destination step, as a trip cannot end where it starts.
+    var openLineDirections: [LineDirection] {
+        guard let openLine else { return [] }
+        return openLine.directions.compactMap { direction in
+            let stops = direction.stops.filter { $0.id != origin?.id }
+            return stops.isEmpty ? nil : LineDirection(headsign: direction.headsign, stops: stops)
+        }
+    }
+
+    /// `true` once a search has come back with neither stops nor lines.
+    var foundNothing: Bool {
+        guard hasSearched, errorMessage == nil, lineResults.isEmpty else { return false }
+        return step == .origin ? originResults.isEmpty : destinationResults.isEmpty
+    }
+
+    private static func code(_ text: String) -> String {
+        String(text.lowercased().filter { $0.isLetter || $0.isNumber })
+    }
+
     // MARK: Search
 
     /// Call as the user types. Searches every place once typing pauses: for
@@ -93,11 +137,14 @@ final class TripEditorModel {
         guard step != .review else { return }
         searchTask?.cancel()
         hasSearched = false
+        // Typing again goes back from a line's stops to searching.
+        openLine = nil
         let query = query
         guard !query.isEmpty else {
             searchTask = nil
             originResults = []
             destinationResults = []
+            lineResults = []
             errorMessage = nil
             return
         }
@@ -111,7 +158,9 @@ final class TripEditorModel {
     private func search(for query: String, in step: Step) async {
         do {
             let results = try await timetable.searchPlaces(matching: query, limit: Self.searchLimit)
+            let lines = try await timetable.searchRoutes(matching: query, limit: Self.lineLimit)
             guard isCurrentSearch(query, in: step) else { return }
+            lineResults = lines
             if step == .origin {
                 originResults = results
             } else {
@@ -123,6 +172,7 @@ final class TripEditorModel {
             guard isCurrentSearch(query, in: step) else { return }
             originResults = []
             destinationResults = []
+            lineResults = []
             errorMessage = error.localizedDescription
         }
         hasSearched = true
@@ -139,7 +189,32 @@ final class TripEditorModel {
         searchText = ""
         originResults = []
         destinationResults = []
+        lineResults = []
+        openLine = nil
         hasSearched = false
+    }
+
+    // MARK: Lines
+
+    /// Lists a line's stops in place of the search results, to choose one.
+    func open(_ route: RouteInfo) async {
+        guard step != .review else { return }
+        openLine = OpenLine(route: route)
+        do {
+            let directions = try await timetable.stops(onRoute: route.id)
+            guard openLine?.route == route else { return }
+            openLine = OpenLine(route: route, directions: directions, isLoading: false)
+            errorMessage = nil
+        } catch {
+            guard openLine?.route == route else { return }
+            openLine = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Back from a line's stops to the search results.
+    func closeLine() {
+        openLine = nil
     }
 
     // MARK: Step 1: origin

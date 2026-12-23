@@ -315,6 +315,23 @@ public struct SavedTrip: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+/// The stops of a line in one direction of travel, in the order a vehicle
+/// reaches them.
+public struct LineDirection: Identifiable, Hashable, Sendable {
+    /// Where vehicles in this direction are heading, such as "City". Empty
+    /// when the line's two directions serve the same places, which are then
+    /// listed once.
+    public var headsign: String
+    public var stops: [Place]
+
+    public var id: String { headsign }
+
+    public init(headsign: String, stops: [Place]) {
+        self.headsign = headsign
+        self.stops = stops
+    }
+}
+
 /// What the installed timetable covers.
 public struct TimetableInfo: Hashable, Sendable {
     public var feedVersion: Int

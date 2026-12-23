@@ -27,12 +27,14 @@ final class SmokeTests: XCTestCase {
     func testSaveATripSeeDeparturesAndOpenAService() throws {
         let app = try launch()
 
-        // Save a trip: City Station to Hilltop Station.
+        // Save a trip: City Station, found as a stop of the HILL line, to
+        // Hilltop Station.
         tap("trips.add", in: app)
         let search = element("editor.search", in: app)
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
-        search.typeText("City")
+        search.typeText("hill")
+        tap("editor.line.HILL", in: app)
         tap("editor.place.100", in: app)
         tap("editor.place.501", in: app)
         tap("editor.save", in: app)

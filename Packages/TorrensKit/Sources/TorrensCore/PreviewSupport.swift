@@ -73,6 +73,30 @@ public struct PreviewTimetable: TimetableQuerying {
         return Array(places.filter { $0.name.localizedCaseInsensitiveContains(query) || $0.code.map(String.init)?.hasPrefix(query) == true }.prefix(limit))
     }
 
+    public func searchRoutes(matching text: String, limit: Int) async throws -> [RouteInfo] {
+        try check()
+        let query = text.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return [] }
+        let found = [Self.busRoute, Self.trainRoute].filter {
+            $0.shortName.lowercased().hasPrefix(query.lowercased()) || $0.longName.localizedCaseInsensitiveContains(query)
+        }
+        return Array(found.prefix(limit))
+    }
+
+    public func stops(onRoute routeID: String) async throws -> [LineDirection] {
+        try check()
+        switch routeID {
+        case Self.trainRoute.id: return [LineDirection(headsign: "", stops: places.filter { $0.modes.contains(.train) })]
+        case Self.busRoute.id:
+            let stops = places.filter { !$0.modes.contains(.train) }
+            return [
+                LineDirection(headsign: stops.last?.name ?? "", stops: stops),
+                LineDirection(headsign: stops.first?.name ?? "", stops: stops.reversed()),
+            ]
+        default: return []
+        }
+    }
+
     public func place(id: Int) async throws -> Place? {
         try check()
         return places.first { $0.id == id }

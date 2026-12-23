@@ -409,4 +409,116 @@ import TorrensCore
         #expect(!(await model.save()))
         #expect(model.errorMessage != nil)
     }
+
+    // MARK: Lines
+
+    @Test func aLineNumberFindsTheLineAndPutsItFirst() async throws {
+        let model = model(store: try await temporaryStore())
+
+        model.updateSearchText("b1")
+        await model.searchTask?.value
+
+        #expect(model.lineResults == [PreviewTimetable.busRoute])
+        #expect(model.linesComeFirst)
+        #expect(!model.foundNothing)
+        // No stop is called that, and the line is still something to show.
+        #expect(model.originResults.isEmpty)
+    }
+
+    @Test func aNameThatAlsoNamesALineListsStopsFirst() async throws {
+        let model = model(store: try await temporaryStore())
+
+        // "Hilltop Station" and the interchange, and the line "Hilltop to City".
+        model.updateSearchText("hilltop")
+        await model.searchTask?.value
+
+        #expect(model.originResults == [PreviewTimetable.hilltop, PreviewTimetable.interchange])
+        #expect(model.lineResults.contains(PreviewTimetable.trainRoute))
+        #expect(!model.linesComeFirst)
+    }
+
+    @Test func nothingFoundMeansNeitherStopsNorLines() async throws {
+        let model = model(store: try await temporaryStore())
+        model.updateSearchText("zzz")
+        #expect(!model.foundNothing)
+        await model.searchTask?.value
+        #expect(model.lineResults.isEmpty)
+        #expect(model.foundNothing)
+    }
+
+    @Test func openingALineListsItsStopsToStartFrom() async throws {
+        let timetable = FakeTimetable()
+        let model = model(timetable, store: try await temporaryStore())
+        model.updateSearchText("hill")
+        await model.searchTask?.value
+
+        await model.open(PreviewTimetable.trainRoute)
+
+        #expect(await timetable.log.lineRequests == ["HILL"])
+        #expect(model.openLine?.route == PreviewTimetable.trainRoute)
+        #expect(model.openLine?.isLoading == false)
+        // A train line's stations, once.
+        #expect(model.openLineDirections.map(\.headsign) == [""])
+        #expect(model.openLineDirections[0].stops == [PreviewTimetable.city, PreviewTimetable.midway, PreviewTimetable.hilltop])
+
+        // Picking one of them is picking an origin like any other.
+        await model.chooseOrigin(PreviewTimetable.midway)
+        #expect(model.origin == PreviewTimetable.midway)
+        #expect(model.step == .destination)
+        #expect(model.openLine == nil)
+        #expect(model.lineResults.isEmpty)
+        #expect(model.searchText.isEmpty)
+    }
+
+    @Test func aBusLineListsItsStopsByDirection() async throws {
+        let model = model(store: try await temporaryStore())
+        model.updateSearchText("B1")
+        await model.searchTask?.value
+        await model.open(PreviewTimetable.busRoute)
+
+        #expect(model.openLineDirections.map(\.headsign) == [PreviewTimetable.interchange.name, PreviewTimetable.kingStreet.name])
+        #expect(model.openLineDirections.map { $0.stops.map(\.id) } == [[301, 305], [305, 301]])
+    }
+
+    @Test func typingAgainOrGoingBackLeavesTheLine() async throws {
+        let model = model(store: try await temporaryStore())
+        model.updateSearchText("hill")
+        await model.searchTask?.value
+        await model.open(PreviewTimetable.trainRoute)
+
+        model.closeLine()
+        #expect(model.openLine == nil)
+        // The results are still there to pick from.
+        #expect(model.lineResults.contains(PreviewTimetable.trainRoute))
+
+        await model.open(PreviewTimetable.trainRoute)
+        model.updateSearchText("hillt")
+        #expect(model.openLine == nil)
+        await model.searchTask?.value
+        #expect(model.originResults.contains(PreviewTimetable.hilltop))
+    }
+
+    @Test func aLineInTheDestinationStepLeavesOutTheOrigin() async throws {
+        let model = model(store: try await temporaryStore())
+        await model.chooseOrigin(PreviewTimetable.city)
+
+        model.updateSearchText("HILL")
+        await model.searchTask?.value
+        #expect(model.lineResults.contains(PreviewTimetable.trainRoute))
+        await model.open(PreviewTimetable.trainRoute)
+        #expect(model.openLineDirections[0].stops == [PreviewTimetable.midway, PreviewTimetable.hilltop])
+
+        await model.chooseDestination(PreviewTimetable.hilltop)
+        #expect(model.destination == PreviewTimetable.hilltop)
+        #expect(model.step == .review)
+        #expect(model.openLine == nil)
+        #expect(model.canSave)
+    }
+
+    @Test func aLineWhoseStopsCannotBeReadSaysSoAndGoesBack() async throws {
+        let model = model(PreviewTimetable(failure: .corruptBundle("unreadable")), store: try await temporaryStore())
+        await model.open(PreviewTimetable.trainRoute)
+        #expect(model.openLine == nil)
+        #expect(model.errorMessage != nil)
+    }
 }
