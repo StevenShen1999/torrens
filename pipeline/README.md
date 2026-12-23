@@ -184,7 +184,8 @@ manifest then names the new bundle.
 
 `unit tests -> check -> build (if changed) -> gh release create feed-<version> --latest`
 
-The app reads `https://github.com/OWNER/REPO/releases/latest/download/manifest.json`.
+The app reads `https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json`
+(`TORRENS_MANIFEST_URL` in `project.yml`).
 
 - The repository must be public. On a private one that URL returns 404, and
   every run would see "changed".
@@ -195,4 +196,6 @@ The app reads `https://github.com/OWNER/REPO/releases/latest/download/manifest.j
   (`…/releases/download/feed-<version>/…`), so a download that began before a
   newer release still finishes.
 - A refused or failed build publishes nothing. The previous release stays latest.
-- The workflow has not run yet: the GitHub repository does not exist.
+- Scheduled runs start once the workflow file is on the default branch. Until
+  the first release exists, the app's first-run download fails with a
+  "not found" error.

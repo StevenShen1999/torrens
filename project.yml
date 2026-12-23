@@ -16,9 +16,9 @@ settings:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    # Where the app looks for the newest timetable. Set once the GitHub repo
-    # exists: https://github.com/<owner>/<repo>/releases/latest/download/manifest.json
-    TORRENS_MANIFEST_URL: "https://example.invalid/torrens/manifest.json"
+    # Where the app looks for the newest timetable: the latest release of the
+    # repository that runs .github/workflows/timetable.yml.
+    TORRENS_MANIFEST_URL: "https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json"
 targets:
   Torrens:
     type: application
