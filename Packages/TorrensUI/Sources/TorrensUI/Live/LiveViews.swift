@@ -24,6 +24,21 @@ struct LiveLine: View {
     }
 }
 
+/// Colours for text that is live rather than from the timetable: green on
+/// time or early, orange when late, as on the "Live" mark. Darker than the
+/// system colours on a light background, where those are too pale to read
+/// as text.
+enum LiveStyle {
+    static let onTime = Color(
+        UIColor { $0.userInterfaceStyle == .dark ? .systemGreen : UIColor(red: 0.05, green: 0.48, blue: 0.2, alpha: 1) })
+    static let late = Color(
+        UIColor { $0.userInterfaceStyle == .dark ? .systemOrange : UIColor(red: 0.72, green: 0.33, blue: 0, alpha: 1) })
+
+    static func color(for time: LiveTime) -> Color {
+        time.minutesLate > 0 ? late : onTime
+    }
+}
+
 extension JourneyLive {
     /// Whether the journey sets off or arrives a minute or more late.
     var isLate: Bool { (departure?.minutesLate ?? 0) > 0 || (arrival?.minutesLate ?? 0) > 0 }

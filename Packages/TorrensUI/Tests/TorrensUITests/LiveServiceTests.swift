@@ -64,6 +64,94 @@ import TorrensCore
         await poll.value
     }
 
+    // MARK: Where the screen opens
+
+    /// A long service: twelve stops five minutes apart from 10:00. The user
+    /// rides from the seventh (10:30) to the tenth (10:45).
+    private var longCalls: [StopCall] {
+        (0..<12).map { index in
+            let time = adelaide(2027, 1, 5, 10, 0).addingTimeInterval(Double(index) * 300)
+            return StopCall(sequence: index, stop: StopRef(id: index + 1, name: "Stop \(index + 1)"), arrival: time, departure: time)
+        }
+    }
+
+    private var longRide: Departure {
+        var ride = departure(at: longCalls[6].departure)
+        ride.tripID = tripID
+        ride.boardStop = longCalls[6].stop
+        ride.alightStop = longCalls[9].stop
+        ride.arrival = longCalls[9].arrival
+        return ride
+    }
+
+    @Test func theScreenOpensWhereTheUserBoards() async {
+        let model = model(live: nil, calls: longCalls, ride: longRide)
+        #expect(model.focusRow == nil)
+        #expect(model.scrollTarget == nil)
+
+        await model.load()
+
+        // The seventh stop, with the sixth above it at the top.
+        #expect(model.focusRow == 6)
+        #expect(model.scrollTarget == 5)
+    }
+
+    @Test func aRideFromTheFirstStopsNeedsNoScrolling() async {
+        // Boarding at the second of five stops: in view as the screen opens.
+        let model = model(live: nil)
+        await model.load()
+        #expect(model.focusRow == 1)
+        #expect(model.scrollTarget == nil)
+    }
+
+    @Test func onceTheVehicleHasLeftTheScreenFollowsItToTheNextStop() async {
+        // 10:37: it has left the user's stop and is next at the ninth, on time.
+        clock.now = adelaide(2027, 1, 5, 10, 37)
+        let live = FakeLive(predictionsByTrip: feed([8, 9, 10, 11], late: 0, calls: longCalls))
+        let model = model(live: live, calls: longCalls, ride: longRide)
+        let poll = await appear(model)
+
+        #expect(model.rows[6].isPassed)
+        #expect(model.focusRow == 8)
+        #expect(model.scrollTarget == 7)
+
+        await finish(poll)
+    }
+
+    @Test func aVehicleStillOnItsWayLeavesTheScreenAtTheBoardingStop() async {
+        // 10:12: it is next at the fourth stop, well before the user's.
+        clock.now = adelaide(2027, 1, 5, 10, 12)
+        let live = FakeLive(predictionsByTrip: feed(Array(3..<12), late: 120, calls: longCalls))
+        let model = model(live: live, calls: longCalls, ride: longRide)
+        let poll = await appear(model)
+
+        #expect(!model.rows[6].isPassed)
+        #expect(model.focusRow == 6)
+        #expect(model.scrollTarget == 5)
+
+        await finish(poll)
+    }
+
+    @Test func pastTheUsersStopTheScreenStaysOnWhereTheyGetOff() async {
+        // 10:52: the vehicle is beyond the stop the user got off at.
+        clock.now = adelaide(2027, 1, 5, 10, 52)
+        let live = FakeLive(predictionsByTrip: feed([11], late: 0, calls: longCalls))
+        let model = model(live: live, calls: longCalls, ride: longRide)
+        let poll = await appear(model)
+
+        #expect(model.focusRow == 9)
+        #expect(model.scrollTarget == 8)
+
+        await finish(poll)
+    }
+
+    @Test func liveColoursFollowHowLateATimeIs() {
+        let due = adelaide(2027, 1, 5, 10, 10)
+        #expect(LiveStyle.color(for: LiveTime(time: due.addingTimeInterval(120), scheduled: due)) == LiveStyle.late)
+        #expect(LiveStyle.color(for: LiveTime(time: due.addingTimeInterval(59), scheduled: due)) == LiveStyle.onTime)
+        #expect(LiveStyle.color(for: LiveTime(time: due.addingTimeInterval(-180), scheduled: due)) == LiveStyle.onTime)
+    }
+
     // MARK: Rows
 
     @Test func aServiceInProgressShowsExpectedArrivalsAheadAndPassedStopsBehind() async {

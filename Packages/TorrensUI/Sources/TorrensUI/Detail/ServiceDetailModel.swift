@@ -112,6 +112,29 @@ final class ServiceDetailModel {
         rows.first { $0.live != nil }?.live
     }
 
+    /// The stop the screen opens at, as a `CallRow.id`: where the user
+    /// boards, or, once the vehicle has left there, the stop it reaches next
+    /// while the user is riding. `nil` before the stops are loaded.
+    var focusRow: Int? {
+        let rows = rows
+        guard let board = rows.firstIndex(where: { $0.role == .board }) else { return nil }
+        var focus = board
+        if rows[board].isPassed, let next = rows.firstIndex(where: { !$0.isPassed }), next > board {
+            focus = min(next, rows.firstIndex { $0.role == .alight } ?? next)
+        }
+        return rows[focus].id
+    }
+
+    /// The row to bring to the top of the screen so that `focusRow` is in
+    /// view with the stop before it, which shows where the vehicle comes
+    /// from. `nil` when the focus is one of the first two stops: they are in
+    /// view as the screen opens.
+    var scrollTarget: Int? {
+        let rows = rows
+        guard let focusRow, let index = rows.firstIndex(where: { $0.id == focusRow }), index >= 2 else { return nil }
+        return rows[index - 1].id
+    }
+
     /// The backend is on a newer timetable than the service's: the screen
     /// says to update.
     var needsNewTimetable: Bool { liveTimes?.needsNewTimetable ?? false }

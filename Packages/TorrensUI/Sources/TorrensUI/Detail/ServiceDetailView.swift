@@ -19,56 +19,50 @@ struct ServiceDetailView: View {
         _model = State(initialValue: ServiceDetailModel(departure: departure, timetable: session.timetable, liveTimes: liveTimes))
     }
 
+    /// The row the screen last scrolled to by itself.
+    @State private var scrolledTo: Int?
+    /// Once the user has scrolled, the screen stays where they put it.
+    @State private var userHasScrolled = false
+
     var body: some View {
-        List {
-            Section {
-                header
-                if model.needsNewTimetable {
-                    LiveNoteLink()
-                        .accessibilityIdentifier("detail.liveNote")
+        // A scroll view, not a list: the stops are one block with a line
+        // through them, and a list cannot scroll to a place inside a row.
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    card {
+                        header
+                            .padding(.vertical, 10)
+                        if model.needsNewTimetable {
+                            Divider()
+                            LiveNoteLink()
+                                .padding(.vertical, 10)
+                                .accessibilityIdentifier("detail.liveNote")
+                        }
+                    }
+                    stops
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            Section {
-                switch model.phase {
-                case .loading:
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .listRowBackground(Color.clear)
-                case .failed(let message):
-                    ContentUnavailableView {
-                        Label("Couldn't load this service", systemImage: Symbol.warning.rawValue)
-                    } description: {
-                        Text(message)
-                    } actions: {
-                        Button("Try again") {
-                            Task { await model.load() }
-                        }
-                    }
-                    .listRowBackground(Color.clear)
-                case .loaded:
-                    if model.rows.isEmpty {
-                        ContentUnavailableView {
-                            Label("Stops unavailable", systemImage: Symbol.unavailable.rawValue)
-                        } description: {
-                            Text("This service isn't in the current timetable.")
-                        }
-                        .listRowBackground(Color.clear)
+            .background(Color(.systemGroupedBackground))
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting { userHasScrolled = true }
+            }
+            // Opens at the user's part of the trip, and moves on with the
+            // vehicle until the user scrolls for themself.
+            .onChange(of: model.scrollTarget, initial: true) { _, target in
+                guard let target, !userHasScrolled, target != scrolledTo else { return }
+                let isFirst = scrolledTo == nil
+                scrolledTo = target
+                Task { @MainActor in
+                    // After the rows are laid out.
+                    await Task.yield()
+                    if isFirst {
+                        proxy.scrollTo(target, anchor: .top)
                     } else {
-                        // One list row for all the stops, so the line through
-                        // them runs unbroken.
-                        let rows = model.rows
-                        VStack(spacing: 0) {
-                            ForEach(rows) { row in
-                                CallRowView(row: row, isFirst: row.id == rows.first?.id, isLast: row.id == rows.last?.id, lineColor: lineColor)
-                                    .accessibilityIdentifier("detail.call.\(row.call.sequence)")
-                            }
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        withAnimation { proxy.scrollTo(target, anchor: .top) }
                     }
-                }
-            } header: {
-                if model.phase == .loaded && !model.rows.isEmpty {
-                    Text("Stops")
                 }
             }
         }
@@ -94,6 +88,64 @@ struct ServiceDetailView: View {
             // The service is from the timetable that was just replaced: its
             // trip id means nothing to the new one.
             model.liveTimes?.retire()
+        }
+    }
+
+    /// A block of content on the grouped background, as a list section is.
+    private func card(@ViewBuilder _ content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+    }
+
+    /// The corner of a list section on this system.
+    private static var cornerRadius: CGFloat {
+        if #available(iOS 26, *) { 26 } else { 10 }
+    }
+
+    @ViewBuilder private var stops: some View {
+        switch model.phase {
+        case .loading:
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.top, 32)
+        case .failed(let message):
+            ContentUnavailableView {
+                Label("Couldn't load this service", systemImage: Symbol.warning.rawValue)
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Try again") {
+                    Task { await model.load() }
+                }
+            }
+        case .loaded:
+            if model.rows.isEmpty {
+                ContentUnavailableView {
+                    Label("Stops unavailable", systemImage: Symbol.unavailable.rawValue)
+                } description: {
+                    Text("This service isn't in the current timetable.")
+                }
+            } else {
+                Text("Stops")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 16)
+                    .padding(.top, 24)
+                    .padding(.bottom, 8)
+                    .accessibilityAddTraits(.isHeader)
+                let rows = model.rows
+                card {
+                    ForEach(rows) { row in
+                        CallRowView(row: row, isFirst: row.id == rows.first?.id, isLast: row.id == rows.last?.id, lineColor: lineColor)
+                            .accessibilityIdentifier("detail.call.\(row.call.sequence)")
+                            .id(row.id)
+                    }
+                }
+            }
         }
     }
 
@@ -240,10 +292,13 @@ private struct CallRowView: View {
     /// time it took the place of when the two differ by a minute or more.
     private func time(alignment: HorizontalAlignment, isStacked: Bool) -> some View {
         VStack(alignment: alignment, spacing: 2) {
+            // A live time is slanted and in the live colour, so it is not
+            // taken for the timetable's.
             Text(TimeText.clock(row.shownTime))
                 .fontWeight(isHighlighted ? .semibold : .regular)
+                .italic(row.live != nil)
                 .monospacedDigit()
-                .foregroundStyle(isDimmed ? .secondary : .primary)
+                .foregroundStyle(timeStyle)
             if let live = row.live {
                 liveStatus(live, isStacked: isStacked, alignment: alignment)
                     .font(.footnote.weight(.medium))
@@ -254,11 +309,18 @@ private struct CallRowView: View {
         }
     }
 
+    /// The colour of the row's time: the live colour for a live time, a
+    /// little fainter on a stop outside the user's ride.
+    private var timeStyle: AnyShapeStyle {
+        if let live = row.live { return AnyShapeStyle(LiveStyle.color(for: live).opacity(isDimmed ? 0.75 : 1)) }
+        return isDimmed ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary)
+    }
+
     /// "2 min late", with the struck-out timetable time when that is kept:
     /// before it on one line, or above it when stacked.
     @ViewBuilder
     private func liveStatus(_ live: LiveTime, isStacked: Bool, alignment: HorizontalAlignment) -> some View {
-        let status = Text(live.status).foregroundStyle(isDimmed ? .secondary : .primary)
+        let status = Text(live.status).foregroundStyle(timeStyle)
         if let replaced = row.replacedTime {
             let timetable = Text(TimeText.clock(replaced))
                 .strikethrough()
