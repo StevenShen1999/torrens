@@ -1,25 +1,122 @@
 # Torrens real-time backend
 
-One Python function that answers three questions with a few kilobytes of JSON:
+A small service that answers three questions with a few kilobytes of JSON:
 what does the real-time feed predict for these trips, where are the vehicles on
-these routes, and which service alerts touch these routes and stops. It runs on
-AWS Lambda behind a function URL. It fetches a feed from the publisher only when
-a phone asks, and keeps each feed in memory until it is due for a refresh.
+these routes, and which service alerts touch these routes and stops.
+
+A poller fetches the publisher's feeds once a minute and stores the latest copy
+in a table. A reader, behind a Lambda function URL, answers phones from that
+table. The publisher sees one poller, however many people use the app.
 
 Python 3.12 or newer, standard library only. Nothing here is deployed
-automatically. The design and its costs are in
+automatically. The research behind the design is in
 [`docs/realtime-backend-aws.md`](../docs/realtime-backend-aws.md).
 
-**Deployed by hand on 23 December 2026**, from commit `838b80c`, to
-`ap-southeast-2`. It runs **without a flood guard**, because the account
-refuses one for now: see [The flood guard](#the-flood-guard). Its address is
-kept out of this repository. What was measured is under
-[Measured on AWS](#measured-on-aws).
+**What is deployed.** All of it, in mode `poller`, in `ap-southeast-2`: the
+reader was deployed by hand on 23 December 2026, and the poller and the table
+were added the same day from commit `59612dd`, as an update in place. What was
+measured is under [Measured on AWS](#measured-on-aws). The reader runs **without a
+flood guard**, because the account refuses one for now: see
+[The flood guard](#the-flood-guard). Its address is kept out of this
+repository.
 
 Real-time data: Adelaide Metro – Department for Infrastructure and Transport,
 South Australia, used under a Creative Commons Attribution licence. This project
 is not affiliated with Adelaide Metro. The three files in `tests/fixtures/` are
 three trips, three vehicles and two alerts cut from those feeds on 23 December 2026.
+
+## How it works
+
+```
+phone -> function URL -> reader -> table
+                         schedule -> poller -> publisher's feeds -> table
+```
+
+| Part | Job |
+|---|---|
+| Poller | "Fetch the publisher's feeds and store the latest copy, ready to serve." Runs once a minute. |
+| Table | "Hold the latest copy of each feed." One DynamoDB table, 36 small items. No history. |
+| Reader | "Answer a phone from the table." The same function and address as before. |
+
+**The poller**
+
+- Every run fetches `trip_updates`. Every fifth run also fetches `service_alerts` and `version.txt`.
+- The first run of a new copy of the poller fetches all three, so a first deploy does not wait five minutes for alerts.
+- It stores what the reader serves: feeds decoded, alert HTML already turned into text, split periods already joined. The reader does no protobuf work for these.
+- A fetch that fails, or a feed that does not decode, leaves the copy already in the table in place. One feed failing never stops the others.
+
+**The reader**
+
+- It never calls the publisher for predictions, alerts or the version. It answers from the table whatever its age, and the app judges staleness from `as_of`.
+- With nothing stored yet it answers `502`.
+- Each running copy keeps what it read in memory for a while (see [Timing rules](#timing-rules)), so it reads the table far less often than it is asked.
+
+**Vehicle positions are different.** The publisher refreshes them every 15 s and a schedule cannot fire that often. So nobody polls them: the reader fetches them when someone has a map open.
+
+1. A request needs positions. The reader looks at the stored copy.
+2. If it was fetched less than 15 s ago, the reader serves it.
+3. If not, the reader tries to take a lease: a conditional write that only one copy can win.
+4. The winner fetches from the publisher and writes the positions back. The others answer from the stored copy and look again 2 s later.
+5. If the winner's fetch fails, the lease stands for 10 s, so nobody tries again before then.
+
+Result: at most one fetch of positions every 15 s across all reader copies, and none when nobody is looking.
+
+**Three modes.** One setting, `TORRENS_MODE`, which `deploy.sh --mode` sets:
+
+| Mode | The reader gets its feeds | The schedule |
+|---|---|---|
+| `poller` (default) | From the table | Runs every minute |
+| `on-demand` | From the publisher, when a request needs them, as before the poller existed | Disabled |
+| `off` | Not at all: every request is answered `503` | Disabled |
+
+Both `poller` and `on-demand` sit behind one interface (`torrens_realtime/feeds.py`) and give the same answer for the same feed. The local server uses `on-demand`.
+
+### The table
+
+One item per key. The key attribute is `feed`.
+
+| Key | Holds | Written by | Size on 23 December 2026 |
+|---|---|---|---|
+| `trip_updates.32.00` to `trip_updates.32.31` | Predictions, in 32 shards by trip id | Poller, every minute | 2.5 KB each; 3.9 KB the largest |
+| `service_alerts` | Every alert, as served | Poller, every fifth minute | 9.1 KB |
+| `version` | The static feed version, as digits | Poller, every fifth minute | 4 bytes |
+| `vehicle_positions` | Every vehicle with a position, as served | Reader, on demand | 10.8 KB |
+| `vehicle_positions.lease` | Until when one reader copy may fetch positions | Reader | A few bytes |
+
+- A body is gzip-compressed JSON. Each item also carries `fetched_at`.
+- A trip goes in shard `crc32(trip_id) % 32`. Every poll rewrites all 32 shards, empty ones included, so a trip that left the feed leaves the table.
+- A trip is stored as a flat list of numbers, four a stop, with times relative to the feed's timestamp. The reader turns it back into the served shape.
+- The shard count is part of the key, so a reader and a poller that disagree about it never read each other's shards.
+- A poll writes the shards one after another. If a request catches two polls, the answer carries the older `as_of`.
+
+**Why shards and not one item per feed.** Measured on the saved feeds of 23 December 2026 (640 trips, 11,518 stops). A read unit is 4 KB read with eventual consistency at half price; a write unit is 1 KB written.
+
+| | One compressed item | 32 shards (built) |
+|---|---|---|
+| Write units for one poll of trip updates | 67 | 99 |
+| Read units for one request, 5 trips | 8.5 | 2.5 |
+| Read units for one request, 8 trips | 8.5 | 4.0 |
+| Read units for one request, 20 trips | 8.5 | 7.5 |
+| Read units a minute for a busy copy that ends up needing everything | 8.5 | 16 |
+| A request can see two polls at once | No | Yes; it carries the older `as_of` |
+
+A request for a few trips loads only the shards those trips fall in, never the whole network. One item would be cheaper to write, and cheaper to read only for a copy busy enough to need every shard each minute. Both fit the free allowance many times over, so the shards win on what a normal request reads.
+
+**Capacity.** The table is provisioned at 10 read and 10 write units a second. The always-free allowance is 25 of each across the account's tables.
+
+| Use | Units | Per second |
+|---|---|---|
+| Writes: one poll of trip updates | 99 a minute | 1.7 |
+| Writes: alerts and version | 11 every five minutes | 0.04 |
+| Writes: positions while a map is open | 12 a refresh (11 for the item, 1 for the lease), four a minute | 0.8 |
+| **Writes in all** | | **2.5 of 10** |
+| Reads: one request for 8 trips, nothing in memory | 4.0, plus 0.5 for the version | |
+| Reads: one busy copy, every shard, alerts, version and positions | 25 a minute | 0.4 |
+| **Reads with ten busy copies** (the account's concurrency quota) | | **4.2 of 10** |
+
+- Writes do not grow with the number of people. Reads grow only with the number of running copies, which the account's quota caps at ten.
+- The poll's 99 units arrive in one burst a minute. DynamoDB lets a table spend up to five minutes of unused capacity in a burst, so 10 a second is enough.
+- `TableReadUnits` and `TableWriteUnits` in the template change both. 5 and 5 would also do if the account needs the allowance elsewhere.
 
 ## Contract
 
@@ -54,9 +151,9 @@ What the app must know about the publisher's feeds today (seen on 23 December 20
 | `404` | Any other path, including one with a trailing slash | `{"error": "not found"}` |
 | `405` | Any method but `GET`, including `HEAD`. Carries `Allow: GET`. | `{"error": "method not allowed"}` |
 | `409` | `feed` is not upstream's current static version. Not sent by `/v1/alerts`. | `{"feed": <current version>}` |
-| `502` | Upstream cannot be read and no earlier copy is in memory | `{"error": "..."}` |
+| `502` | The feed cannot be had: nothing is stored yet, or it cannot be read and no earlier copy is in memory | `{"error": "..."}` |
 
-The shape lives in one module, `torrens_realtime/api.py`.
+The contract is the same in every mode. The routes, limits and status codes are in `torrens_realtime/api.py`; the shape of a stop, a vehicle and an alert is in `torrens_realtime/shapes.py`.
 
 ### `/v1/predictions`
 
@@ -200,6 +297,25 @@ An alert is listed when it names a requested route, stop or trip, or when it is 
 
 ### Timing rules
 
+**Mode `poller`.** What the poller does is in [How it works](#how-it-works). A reader copy keeps what it read from the table in memory:
+
+| Feed | Kept in memory for at most | The poller replaces it every |
+|---|---|---|
+| Predictions (each shard) | 60 s | 60 s |
+| Alerts | 120 s | 5 minutes |
+| Version | 5 minutes | 5 minutes |
+| Positions | Until the stored copy is 15 s old | On demand, at most every 15 s |
+
+- A copy reads the table again 10 s after the next poll is due, if that comes sooner than the window ends. So it picks a new copy up soon after it lands, not a whole window later.
+- When the poller is late or down, a copy reads once a window and serves what is there.
+- Predictions are as old as the publisher's copy was when polled, plus up to about 70 s in the table and the reader's memory.
+- How old the publisher's copy is when polled depends on the second the schedule fires. Deployed, it fires 20 s past each minute. The publisher stamped its copies 8 s past the minute in the samples, so the poller most likely picks one up about 12 s old, and a prediction is then at most about 80 s old. One request after the deploy saw a feed 71 s old.
+- The schedule chooses that second, not this code. If the schedule is ever created again it may fire at another, and at the worst one a prediction would be up to about two minutes old.
+- For up to about 6 minutes after the publisher releases a new static version, the old `feed` still gets `200`.
+- When the table cannot be read, a copy serves what it has in memory and waits 10 s before trying the table again. With nothing in memory it answers `502`.
+
+**Mode `on-demand`.**
+
 | Rule | Value | Constant in `upstream.py` |
 |---|---|---|
 | Trip updates are fetched again once their header timestamp is this old | 60 s | `REFRESH_SECONDS` |
@@ -219,21 +335,29 @@ An alert is listed when it names a requested route, stop or trip, or when it is 
 - `500 {"error": "internal error"}`: a bug in the function.
 - `429`: sent by Lambda itself when the flood guard is reached or the function is switched off. The body is Lambda's. With the default guard of 1, two requests at the same moment are enough: the app sends one at a time and retries on `429`.
 - `503 {"error": "the function code has not been uploaded yet"}`: the stack exists but `deploy.sh` did not finish.
+- `503 {"error": "the service is switched off"}`: mode `off`.
 
 ## Layout
 
 | Path | Job |
 |---|---|
-| `index.py` | Lambda entry point: reads the event, writes one log line, returns the response |
-| `torrens_realtime/api.py` | The contract: checks the request and shapes every response |
-| `torrens_realtime/upstream.py` | Fetches the three feeds and `version.txt`, and decides when to fetch again |
+| `index.py` | Lambda entry points: `handler` for the reader, `poll` for the poller. Chooses the mode. |
+| `torrens_realtime/api.py` | The contract: routes, limits and status codes |
+| `torrens_realtime/shapes.py` | The shape of a stop, a vehicle and an alert in an answer |
+| `torrens_realtime/feeds.py` | The one interface the reader gets its feeds through, and the on-demand implementation |
+| `torrens_realtime/stored.py` | The other implementation: reads the table; holds the positions lease logic and the table layout |
+| `torrens_realtime/poller.py` | Fetches the feeds and stores them |
+| `torrens_realtime/store.py` | The table: an interface, and DynamoDB behind it |
+| `torrens_realtime/upstream.py` | Fetches from the publisher, and decides when to fetch again on demand |
 | `torrens_realtime/gtfsrt.py` | Hand-written GTFS-Realtime decoder for trip updates, vehicle positions and alerts |
 | `torrens_realtime/plaintext.py` | Turns the HTML in alert text into plain text |
 | `torrens_realtime/local.py` | Serves the function on this machine, compression included; not uploaded |
 | `template.json` | CloudFormation template |
 | `package.py` | Builds the zip Lambda runs |
 | `deploy.sh` | Deploys with the AWS CLI |
-| `tests/` | Unit tests; `tests/pb.py` builds protobuf bytes for them |
+| `tests/` | Unit tests; `tests/pb.py` builds protobuf bytes and `tests/fakes.py` holds the in-memory table |
+
+`boto3` is the only thing used that is not in the standard library. The Lambda runtime provides it; `store.py` imports it when a function first needs the table. It is never packaged and no test needs it.
 
 ## Test
 
@@ -273,23 +397,66 @@ Needs bash, Python 3.12 or newer and the AWS CLI version 2. No SAM, Docker, Node
 
 The profile name is required. `--account` is optional and recommended: the script stops if the profile belongs to another account. `./deploy.sh <aws-profile> --dry-run` prints the commands and runs none.
 
+On the account as it is today, whose concurrency quota is 10, the command is:
+
+```bash
+./deploy.sh <aws-profile> --account <12-digit account id> --reserved-concurrency -1
+```
+
+| Option | Meaning |
+|---|---|
+| `--account ID` | Stop unless the profile belongs to this account |
+| `--mode poller`, `on-demand` or `off` | Where the reader gets its feeds. Default `poller`. |
+| `--reserved-concurrency N` | The flood guard. Default 1; `-1` for none; `0` for off. |
+| `--system-log-level WARN`, `INFO` or `DEBUG` | Default `WARN` |
+| `--dry-run` | Print the commands; run none |
+
 What the script does, always in `ap-southeast-2`:
 
 1. Clears any AWS credentials and region in the environment, so only the named profile is used.
 2. Prints the account id, and stops if it is not the one given.
-3. On a first deploy, checks that the account allows the flood guard (see below).
+3. Checks that the account allows the flood guard (see below), and stops if not.
 4. Builds `build/function.zip` from `index.py` and `torrens_realtime/`.
-5. Creates or updates the stack `torrens-realtime` from `template.json`. A new function starts with placeholder code that answers `503`.
-6. Uploads the zip straight to Lambda and waits until it is live.
-7. Prints the URL.
+5. Creates or updates the stack `torrens-realtime` from `template.json`, in place. A new function starts with placeholder code.
+6. Uploads the zip to the poller.
+7. In mode `poller`, runs the poller once, so the table is full before the reader looks at it. If that poll does not store every feed, the script stops here and the reader is left as it was.
+8. Uploads the zip to the reader. From this moment it answers in the chosen mode.
+9. Prints the URL.
 
-The stack holds six resources: the function, its URL, two permissions that make the URL public, a role that can only write to the function's log, and the log group.
+**The address does not change.** The reader, its URL and its two permissions keep their logical ids and names in the template, so CloudFormation updates them in place. A test pins this.
+
+**No request finds an empty table.** Until step 8 the reader runs the code it already had and answers as before. The first deploy of the poller is an update of a reader that fetches on demand: it goes on doing that through steps 5 to 7, about two minutes, and switches to the table only once the table is full.
+
+**What to expect in the first two minutes of that deploy:**
+
+| When | What you see |
+|---|---|
+| Step 5, a minute or two | CloudFormation creates the table, the poller, its roles and the schedule. The schedule starts; until step 6 it runs placeholder code that stores nothing. |
+| Step 7 | The line `first poll: {"trip_updates": "stored", "service_alerts": "stored", "version": "stored"}` |
+| Step 8, a few seconds | `deployed in mode poller:` and the address, the same one as before |
+| The next request | A cold start, slower than usual because the reader now loads `boto3`: 1.37 s when deployed. Then `200`, with the same body shape as before. |
+| Every minute after | The `as_of` of `/v1/predictions` moves forward by 60. The poller's log gains one line a minute, ending `"trip_updates":"stored"`. Deployed, the runs come 20 s past the minute. |
+| The first map request | The reader's log line says `"upstream":"fetched"`; for the next 15 s it says `"stored"` or `"cached"` |
+
+The stack holds twelve resources:
+
+| Resource | What it is |
+|---|---|
+| `Function`, `Url`, `UrlPermission`, `UrlInvokePermission`, `LogGroup` | The reader, its public URL and its log, as before |
+| `Role` | The reader's role: read the table, write the two positions items, write its own log |
+| `Table` | The feed table, provisioned |
+| `PollerFunction`, `PollerLogGroup` | The poller and its log |
+| `PollerRole` | The poller's role: write the table, write its own log |
+| `Schedule` | Runs the poller once a minute; disabled unless the mode is `poller` |
+| `SchedulerRole` | Lets the schedule start the poller, and nothing else |
 
 | Setting | Value |
 |---|---|
-| Runtime | `python3.14` on arm64, 512 MB, 15 s timeout, no VPC |
-| Log | `/aws/lambda/torrens-realtime`, kept 14 days |
-| Log content | One JSON line per request: status, timing, bytes sent, counts. Never the feed, the query or an address. |
+| Runtime, both functions | `python3.14` on arm64, 512 MB, no VPC |
+| Timeout | Reader 15 s; poller 30 s |
+| Logs | `/aws/lambda/torrens-realtime` and `/aws/lambda/torrens-realtime-poller`, kept 14 days |
+| Reader's log | One JSON line per request: status, timing, bytes sent, counts. Never the feed, the query or an address. |
+| Poller's log | One JSON line per run: what happened to each feed, and timing. Never the feed. |
 | Lambda's own START and REPORT lines | Off. `--system-log-level INFO` turns them on, to see billed time and cold starts. |
 
 ### The flood guard
@@ -314,25 +481,36 @@ To set the guard:
 
 Do both in one sitting. A raised quota without the guard raises the cap: at the usual quota of 1,000 the worst case would be a hundred times larger than it is today.
 
-## Switch it off
+**The poller shares the quota.** The reader and the poller draw on the same ten copies. A flood that keeps all ten busy can keep the poller from starting, and then that minute's poll is skipped and the table grows stale until the flood ends. A guard on the reader, once the quota allows one, also protects the poller.
 
-At once:
+## Switch back to on demand
+
+```bash
+./deploy.sh <aws-profile> --account <12-digit account id> --mode on-demand --reserved-concurrency -1
+```
+
+The reader fetches from the publisher again, as it did before the poller, and the schedule is disabled. The table and the poller stay, unused and free. The address does not change. `--mode poller` switches back; the script fills the table again before it finishes.
+
+## Switch everything off
+
+```bash
+./deploy.sh <aws-profile> --account <12-digit account id> --mode off --reserved-concurrency -1
+```
+
+- Every request is answered `503 {"error": "the service is switched off"}`.
+- The schedule is disabled, so the poller stops. Nothing is fetched from the publisher and nothing is read or written in the table.
+- The address does not change. `--mode poller` switches everything back on.
+- Requests still reach the function, so a flood still costs requests: at most US$1.73 a day on today's account, with next to no compute or data out.
+
+To stop requests reaching the function at all, set the flood guard to 0. Every request then gets `429` from Lambda and nothing runs:
 
 ```bash
 aws --profile <aws-profile> --region ap-southeast-2 lambda put-function-concurrency --function-name torrens-realtime --reserved-concurrent-executions 0
 ```
 
-Or through the stack, which takes about a minute:
+On the deployed account, whose quota is below 100, Lambda may refuse a reservation of 0; this has not been tried.
 
-```bash
-./deploy.sh <aws-profile> --reserved-concurrency 0
-```
-
-Every request then gets `429` and nothing runs. `./deploy.sh <aws-profile>` switches it back on.
-
-On the deployed account, whose quota is below 100, Lambda may refuse a reservation of 0 as well; this has not been tried. Deleting the stack always works.
-
-To remove everything, logs included:
+**Do not delete the stack to switch off.** Deleting it deletes the function URL, and a new stack gets a new address, which the app would then have to be given. Delete it only to remove everything for good, logs and table included:
 
 ```bash
 aws --profile <aws-profile> --region ap-southeast-2 cloudformation delete-stack --stack-name torrens-realtime
@@ -340,11 +518,57 @@ aws --profile <aws-profile> --region ap-southeast-2 cloudformation delete-stack 
 
 ## Cost
 
-US$0 a month at one to ten phones, inside Lambda's always-free allowance of 1,000,000 requests and 400,000 GB-seconds a month. Prices and sources are in the design document.
+US$0 a month at one to ten phones. Prices and sources are in the design document.
+
+### Allowances used
+
+A 31-day month, ten phones, each open 30 minutes a day and asking every 30 s. Everything marked "estimate" has not been measured on Lambda. The poller's time is from its own log; what Lambda bills is a little more.
+
+| Allowance, always free | A month allows | Poller | Ten phones | Used |
+|---|---|---|---|---|
+| Lambda requests | 1,000,000 | 44,640 | 18,600 | 6% |
+| Lambda compute, GB-seconds | 400,000 | 12,000 (0.5 to 0.6 s a run at 512 MB, as logged) | 465 (estimate: 50 ms a request) | 3% |
+| Scheduler invocations | 14,000,000 | 44,640 | | 0.3% |
+| DynamoDB write units a second | 25 | 1.7; 2.5 while a map is open | | 10% |
+| DynamoDB read units a second | 25 | | Under 0.1 | Under 1% |
+| DynamoDB storage | 25 GB | 0.1 MB | | 0% |
+| Data out | 100 GB | | 11 MB | 0% |
+| Logs | 5 GB | 7 MB | 3 MB | 0.2% |
+
+The poller is now the larger part, and it costs the same whether one person uses the app or ten thousand.
+
+### 1,000 and 10,000 people a day
+
+**An estimate, not a measurement.** It assumes each person opens the app twice a day for five minutes, the app asks for predictions every 30 s and for alerts once a session, and one session in five has the map open for two minutes, asking every 15 s. That is about 25 requests a person a day.
+
+| | 1,000 people a day | 10,000 people a day |
+|---|---|---|
+| Requests a month | 756,000 | 7,560,000 |
+| Lambda requests beyond the free million, at US$0.20 a million | US$0 | US$1.31 |
+| Lambda compute, at 50 ms a request plus the poller | 31,000 GB-seconds: free | 201,000 GB-seconds: free |
+| DynamoDB, 10 read and 10 write units | Free | Free |
+| Data out at about 1 KB an answer | 0.8 GB: free | 7.6 GB: free |
+| Logs at 170 bytes a request | 0.1 GB: free | 1.3 GB: free |
+| **A month** | **US$0** | **about US$1.30** |
+
+- The table does not grow with people: writes are the poller's, and reads are capped by the ten copies the account allows.
+- Ten requests a second at the busiest hour, at 50 ms each, keep less than one copy busy on average. The quota of ten copies allows about a hundred requests a second before Lambda answers `429`.
+- Logs pass the free 5 GB at about 40,000 people a day, and then cost US$0.67 a GB.
+- At this size the missing flood guard matters more than any figure above: see [What a sustained flood costs](#what-a-sustained-flood-costs).
+
+### What the publisher sees
+
+| Feed | In mode `poller` | In mode `on-demand` |
+|---|---|---|
+| `trip_updates` | One request a minute: 44,640 a month, 12 to 15 GB | At most one a minute for each running copy of the reader, and only while people ask |
+| `service_alerts`, `version.txt` | One request each every five minutes | At most one every two and five minutes for each running copy |
+| `vehicle_positions` | At most one every 15 s, and only while someone has a map open | At most one every 15 s for each running copy |
+
+In mode `poller` the load on the publisher does not depend on how many people use the app.
 
 ### A map left open
 
-The app's polling rate sets the cost, not the feed. The function fetches positions from upstream at most four times a minute per running copy (42 KB each, inbound is free), however often phones ask.
+The app's polling rate sets the cost, not the feed. In mode `poller` the reader fetches positions from the publisher at most four times a minute in all (42 KB each, inbound is free), however many phones ask and however often.
 
 Assuming the app asks for vehicles every 15 s while the map is open, and every request takes 0.3 s at 512 MB (an estimate; nothing has run on Lambda):
 
@@ -411,7 +635,47 @@ On the Free plan AWS cannot charge. On the Paid plan nothing stops a charge but 
 
 ## Measured on AWS
 
-On 23 December 2026, in `ap-southeast-2`, right after the deploy of commit `838b80c`. Times were taken from a Mac in Adelaide and include the network.
+All on 23 December 2026, in `ap-southeast-2`. Times were taken from a Mac in Adelaide and include the network.
+
+### The poller, the table and the reader in mode `poller`
+
+Right after the deploy of commit `59612dd` with `./deploy.sh <aws-profile> --account <id> --reserved-concurrency -1`.
+
+**The deploy**
+
+- The stack updated in place, and the function's address is the same as before.
+- The script printed `first poll: {"trip_updates": "stored", "service_alerts": "stored", "version": "stored"}` and then `deployed in mode poller`.
+- The schedule is `ENABLED`, and the table is provisioned at 10 read and 10 write units.
+
+**Speed**
+
+| Request | Time |
+|---|---|
+| The first request after the deploy: a cold start that loaded `boto3`, read the version from the table and answered `409` | 1.37 s |
+| Vehicles for five routes, with a fetch of positions through the lease | 0.25 s |
+| Predictions for five trips, from the table (twice) | 0.10 s |
+| Alerts for 15 routes | 0.12 s |
+
+**The poller's log**
+
+| Run | Time in the log |
+|---|---|
+| The first, on a cold start | 1,775 ms |
+| The next two | 485 ms and 577 ms |
+
+- Runs came 20 s past the minute (04:09:20 and 04:10:20 UTC), not at the start of it.
+- The run whose poll number divides by five stored the alerts and the version; the run before it skipped them. The poll number comes from the time the schedule passes, so that works too.
+- The log also held one line from `botocore` on each cold start, "Found credentials in environment variables." The code now keeps that out; the change has not been deployed.
+
+**Answers**
+
+- The predictions feed was 71 s old when asked.
+- All 16 checks of the repository's backend check script pass in mode `poller`: the three routes, plain-text and compressed alerts, and the four refusals.
+- Positions were fetched through the lease. The lease is a write under the reader's restricted permission, so that permission works. Whether the positions item itself was written back was not checked; it falls under the same permission.
+
+### The reader alone, fetching on demand
+
+Right after the deploy of commit `838b80c`, before the poller existed.
 
 **The deploy**
 
@@ -440,11 +704,14 @@ On 23 December 2026, in `ap-southeast-2`, right after the deploy of commit `838b
 ## Not yet seen on AWS
 
 - A `429`, from the flood guard or from switching the function off.
-- The stale copy served when upstream fails.
+- A stale copy served because the table or the publisher failed.
 - A `502`.
+- The positions lease with several reader copies asking at once.
+- The modes `on-demand` and `off` since the poller was deployed, and so a `503` from `off`.
 - Whether Lambda accepts a reservation of 0 on an account whose quota is below 100.
-- Billed duration and memory used. The times above are what a phone sees, not what Lambda bills.
-- That the log shows exactly one line per request. AWS documents that the JSON log format with system level `WARN` drops START and REPORT.
-- How vehicles and alerts look at other times of day. The field notes in the contract come from samples taken within two hours on one day.
+- Billed duration and memory used. The times above are what a phone and the poller's own log see, not what Lambda bills.
+- The table under a longer run. Only the first few polls were watched; none was throttled.
+- A log with exactly one line per run and per request. The deployment showed an extra line from `botocore`; the fix is in the code and not yet deployed.
+- How the feeds look at other times of day. The field notes in the contract come from samples taken within two hours on one day.
 
-The unit tests cover the first three with a fake network and clock. The template also passes `cfn-lint` 1.64.0.
+The unit tests cover the first five with a fake network, clock and table.

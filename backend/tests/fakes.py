@@ -1,16 +1,11 @@
 """Stand-ins for the network and the clock."""
 
 from torrens_realtime.api import Api
-from torrens_realtime.upstream import (
-    SERVICE_ALERTS_URL,
-    TRIP_UPDATES_URL,
-    VEHICLE_POSITIONS_URL,
-    VERSION_URL,
-    AlertSource,
-    FeedSource,
-    VehicleSource,
-    VersionSource,
-)
+from torrens_realtime.feeds import OnDemandFeeds
+from torrens_realtime.poller import Poller
+from torrens_realtime.store import Record, StoreError
+from torrens_realtime.stored import StoredFeeds
+from torrens_realtime.upstream import SERVICE_ALERTS_URL, TRIP_UPDATES_URL, VEHICLE_POSITIONS_URL, VERSION_URL
 
 
 class FakeUpstream:
@@ -86,4 +81,54 @@ class FakeClock:
 
 
 def make_api(upstream: FakeUpstream, clock: FakeClock) -> Api:
-    return Api(*(source(upstream, clock) for source in (VersionSource, FeedSource, VehicleSource, AlertSource)))
+    """An Api that fetches on demand from the fake upstream."""
+    return Api(OnDemandFeeds(upstream, clock))
+
+
+class MemoryStore:
+    """The Store interface in memory. It counts what is asked of it and can be
+    told to fail."""
+
+    def __init__(self):
+        self.records: dict[str, Record] = {}
+        self.leases: dict[str, float] = {}
+        self.reads: list[list[str]] = []  # the keys of each read
+        self.writes: list[list[str]] = []  # the keys of each write
+        self.lease_attempts: list[float] = []
+        self.fail_reads = False
+        self.fail_writes = False
+        self.fail_leases = False
+
+    def read(self, keys: list[str]) -> dict[str, Record]:
+        self.reads.append(list(keys))
+        if self.fail_reads:
+            raise StoreError("the table cannot be read")
+        return {key: self.records[key] for key in keys if key in self.records}
+
+    def write(self, records: dict[str, Record]) -> None:
+        self.writes.append(list(records))
+        if self.fail_writes:
+            raise StoreError("the table cannot be written")
+        self.records.update(records)
+
+    def take_lease(self, key: str, now: float, until: float) -> bool:
+        self.lease_attempts.append(now)
+        if self.fail_leases:
+            raise StoreError("the lease cannot be written")
+        if self.leases.get(key, 0) > now:
+            return False
+        self.leases[key] = until
+        return True
+
+    def keys_read(self) -> list[str]:
+        return [key for keys in self.reads for key in keys]
+
+
+def stored_api(store: MemoryStore, upstream: FakeUpstream, clock: FakeClock) -> Api:
+    """An Api for one reader copy that answers from the store."""
+    return Api(StoredFeeds(store, upstream, clock))
+
+
+def poll_once(store: MemoryStore, upstream: FakeUpstream, clock: FakeClock) -> dict[str, str]:
+    """The first run of a new poller copy: it stores every feed it can fetch."""
+    return Poller(upstream, clock, store).run()

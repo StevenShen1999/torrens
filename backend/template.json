@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Torrens real-time backend: one Python function behind a public function URL. The stack creates the function with placeholder code; deploy.sh then uploads the real code.",
+  "Description": "Torrens real-time backend: a reader behind a public function URL, a poller on a one-minute schedule and the table between them. The stack creates each function with placeholder code; deploy.sh then uploads the real code.",
   "Parameters": {
     "FunctionName": {
       "Type": "String",
@@ -18,13 +18,58 @@
     "SystemLogLevel": {
       "Type": "String",
       "Default": "WARN",
-      "AllowedValues": ["WARN", "INFO", "DEBUG"],
+      "AllowedValues": [
+        "WARN",
+        "INFO",
+        "DEBUG"
+      ],
       "Description": "WARN keeps Lambda's own START and REPORT lines out of the log, so each request writes one line. INFO adds them, to see billed time and cold starts."
+    },
+    "Mode": {
+      "Type": "String",
+      "Default": "poller",
+      "AllowedValues": [
+        "poller",
+        "on-demand",
+        "off"
+      ],
+      "Description": "Where the reader gets its feeds. poller: from the table, which the poller fills every minute. on-demand: from the publisher, fetched when a request needs them; the schedule is disabled. off: every request is answered 503 and the schedule is disabled."
+    },
+    "TableReadUnits": {
+      "Type": "Number",
+      "Default": 10,
+      "MinValue": 1,
+      "MaxValue": 25,
+      "Description": "Provisioned read units a second for the feed table. An account's always-free allowance is 25 across all its tables."
+    },
+    "TableWriteUnits": {
+      "Type": "Number",
+      "Default": 10,
+      "MinValue": 1,
+      "MaxValue": 25,
+      "Description": "Provisioned write units a second for the feed table. An account's always-free allowance is 25 across all its tables."
     }
   },
   "Conditions": {
     "HasReservedConcurrency": {
-      "Fn::Not": [{ "Fn::Equals": [{ "Ref": "ReservedConcurrency" }, -1] }]
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "ReservedConcurrency"
+            },
+            -1
+          ]
+        }
+      ]
+    },
+    "Polling": {
+      "Fn::Equals": [
+        {
+          "Ref": "Mode"
+        },
+        "poller"
+      ]
     }
   },
   "Resources": {
@@ -33,7 +78,9 @@
       "DeletionPolicy": "Delete",
       "UpdateReplacePolicy": "Delete",
       "Properties": {
-        "LogGroupName": { "Fn::Sub": "/aws/lambda/${FunctionName}" },
+        "LogGroupName": {
+          "Fn::Sub": "/aws/lambda/${FunctionName}"
+        },
         "RetentionInDays": 14
       }
     },
@@ -45,7 +92,9 @@
           "Statement": [
             {
               "Effect": "Allow",
-              "Principal": { "Service": "lambda.amazonaws.com" },
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
               "Action": "sts:AssumeRole"
             }
           ]
@@ -58,8 +107,55 @@
               "Statement": [
                 {
                   "Effect": "Allow",
-                  "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
-                  "Resource": { "Fn::GetAtt": ["LogGroup", "Arn"] }
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "LogGroup",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "read-feeds-and-refresh-positions",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem",
+                    "dynamodb:BatchGetItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Table",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "dynamodb:PutItem",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Table",
+                      "Arn"
+                    ]
+                  },
+                  "Condition": {
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:LeadingKeys": [
+                        "vehicle_positions",
+                        "vehicle_positions.lease"
+                      ]
+                    }
+                  }
                 }
               ]
             }
@@ -70,39 +166,77 @@
     "Function": {
       "Type": "AWS::Lambda::Function",
       "Properties": {
-        "FunctionName": { "Ref": "FunctionName" },
+        "FunctionName": {
+          "Ref": "FunctionName"
+        },
         "Description": "Torrens real-time predictions for a handful of trips.",
         "Runtime": "python3.14",
-        "Architectures": ["arm64"],
+        "Architectures": [
+          "arm64"
+        ],
         "Handler": "index.handler",
         "MemorySize": 512,
         "Timeout": 15,
-        "Role": { "Fn::GetAtt": ["Role", "Arn"] },
+        "Role": {
+          "Fn::GetAtt": [
+            "Role",
+            "Arn"
+          ]
+        },
         "ReservedConcurrentExecutions": {
-          "Fn::If": ["HasReservedConcurrency", { "Ref": "ReservedConcurrency" }, { "Ref": "AWS::NoValue" }]
+          "Fn::If": [
+            "HasReservedConcurrency",
+            {
+              "Ref": "ReservedConcurrency"
+            },
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
         },
         "LoggingConfig": {
-          "LogGroup": { "Ref": "LogGroup" },
+          "LogGroup": {
+            "Ref": "LogGroup"
+          },
           "LogFormat": "JSON",
           "ApplicationLogLevel": "INFO",
-          "SystemLogLevel": { "Ref": "SystemLogLevel" }
+          "SystemLogLevel": {
+            "Ref": "SystemLogLevel"
+          }
         },
         "Code": {
           "ZipFile": "import json\n\n\ndef handler(event, context):\n    # Placeholder from template.json. deploy.sh replaces it with the real code.\n    return {\n        \"statusCode\": 503,\n        \"headers\": {\"Content-Type\": \"application/json; charset=utf-8\", \"Cache-Control\": \"no-store\"},\n        \"body\": json.dumps({\"error\": \"the function code has not been uploaded yet\"}),\n    }\n"
+        },
+        "Environment": {
+          "Variables": {
+            "TORRENS_MODE": {
+              "Ref": "Mode"
+            },
+            "TORRENS_TABLE": {
+              "Ref": "Table"
+            }
+          }
         }
       }
     },
     "Url": {
       "Type": "AWS::Lambda::Url",
       "Properties": {
-        "TargetFunctionArn": { "Fn::GetAtt": ["Function", "Arn"] },
+        "TargetFunctionArn": {
+          "Fn::GetAtt": [
+            "Function",
+            "Arn"
+          ]
+        },
         "AuthType": "NONE"
       }
     },
     "UrlPermission": {
       "Type": "AWS::Lambda::Permission",
       "Properties": {
-        "FunctionName": { "Ref": "Function" },
+        "FunctionName": {
+          "Ref": "Function"
+        },
         "Action": "lambda:InvokeFunctionUrl",
         "Principal": "*",
         "FunctionUrlAuthType": "NONE"
@@ -111,21 +245,270 @@
     "UrlInvokePermission": {
       "Type": "AWS::Lambda::Permission",
       "Properties": {
-        "FunctionName": { "Ref": "Function" },
+        "FunctionName": {
+          "Ref": "Function"
+        },
         "Action": "lambda:InvokeFunction",
         "Principal": "*",
         "InvokedViaFunctionUrl": true
+      }
+    },
+    "Table": {
+      "Type": "AWS::DynamoDB::Table",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete",
+      "Properties": {
+        "TableName": {
+          "Fn::Sub": "${FunctionName}-feeds"
+        },
+        "BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {
+          "ReadCapacityUnits": {
+            "Ref": "TableReadUnits"
+          },
+          "WriteCapacityUnits": {
+            "Ref": "TableWriteUnits"
+          }
+        },
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "feed",
+            "AttributeType": "S"
+          }
+        ],
+        "KeySchema": [
+          {
+            "AttributeName": "feed",
+            "KeyType": "HASH"
+          }
+        ]
+      }
+    },
+    "PollerLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/lambda/${FunctionName}-poller"
+        },
+        "RetentionInDays": 14
+      }
+    },
+    "PollerRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "write-own-log",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "PollerLogGroup",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "write-feeds",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:PutItem",
+                    "dynamodb:BatchWriteItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Table",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "PollerFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": {
+          "Fn::Sub": "${FunctionName}-poller"
+        },
+        "Description": "Stores the latest copy of the publisher's real-time feeds, once a minute.",
+        "Runtime": "python3.14",
+        "Architectures": [
+          "arm64"
+        ],
+        "Handler": "index.poll",
+        "MemorySize": 512,
+        "Timeout": 30,
+        "Role": {
+          "Fn::GetAtt": [
+            "PollerRole",
+            "Arn"
+          ]
+        },
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "PollerLogGroup"
+          },
+          "LogFormat": "JSON",
+          "ApplicationLogLevel": "INFO",
+          "SystemLogLevel": {
+            "Ref": "SystemLogLevel"
+          }
+        },
+        "Environment": {
+          "Variables": {
+            "TORRENS_TABLE": {
+              "Ref": "Table"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "def poll(event, context):\n    # Placeholder from template.json. deploy.sh replaces it with the real code.\n    return {\"skipped\": \"the function code has not been uploaded yet\"}\n"
+        }
+      }
+    },
+    "SchedulerRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "scheduler.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "start-the-poller",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:InvokeFunction",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "PollerFunction",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Schedule": {
+      "Type": "AWS::Scheduler::Schedule",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${FunctionName}-poll"
+        },
+        "Description": "Runs the poller once a minute.",
+        "ScheduleExpression": "cron(* * * * ? *)",
+        "FlexibleTimeWindow": {
+          "Mode": "OFF"
+        },
+        "State": {
+          "Fn::If": [
+            "Polling",
+            "ENABLED",
+            "DISABLED"
+          ]
+        },
+        "Target": {
+          "Arn": {
+            "Fn::GetAtt": [
+              "PollerFunction",
+              "Arn"
+            ]
+          },
+          "RoleArn": {
+            "Fn::GetAtt": [
+              "SchedulerRole",
+              "Arn"
+            ]
+          },
+          "Input": "{\"scheduled_time\":\"<aws.scheduler.scheduled-time>\"}",
+          "RetryPolicy": {
+            "MaximumRetryAttempts": 0,
+            "MaximumEventAgeInSeconds": 60
+          }
+        }
       }
     }
   },
   "Outputs": {
     "FunctionName": {
       "Description": "The Lambda function.",
-      "Value": { "Ref": "Function" }
+      "Value": {
+        "Ref": "Function"
+      }
     },
     "FunctionUrl": {
       "Description": "The public base URL. It ends with a slash; the route is v1/predictions.",
-      "Value": { "Fn::GetAtt": ["Url", "FunctionUrl"] }
+      "Value": {
+        "Fn::GetAtt": [
+          "Url",
+          "FunctionUrl"
+        ]
+      }
+    },
+    "PollerFunctionName": {
+      "Description": "The poller's Lambda function.",
+      "Value": {
+        "Ref": "PollerFunction"
+      }
+    },
+    "TableName": {
+      "Description": "The table that holds the latest copy of each feed.",
+      "Value": {
+        "Ref": "Table"
+      }
     }
   }
 }

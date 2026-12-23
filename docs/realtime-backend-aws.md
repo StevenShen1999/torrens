@@ -1,49 +1,52 @@
-# Run the real-time backend as one on-demand Lambda function
+# Run the real-time backend as a poller, a table and a reader on Lambda
 
-**Summary.** A new AWS account no longer gets 12-month allowances: it gets US$100 to US$200 of credits, a Free plan that closes after six months, and the "always free" monthly allowances, which never expire. Polling the real-time feed every 60 seconds uses under 10% of every always-free allowance. At one to ten phones the cheapest and simplest design does not poll at all.
+**Decision.** Design (b): a poller fetches the publisher's feeds once a minute and stores the latest copy in a DynamoDB table; a reader behind a Lambda function URL answers phones from that table. Expected cost: **US$0 a month at one to ten phones, and about US$1.30 a month at 10,000 people a day** (an estimate).
 
-**Recommendation.** Design (d): one Python Lambda function behind a function URL. It fetches the upstream feed when a phone asks, keeps it in memory until upstream's next refresh, and answers with about 1 KB per trip. Expected cost: **US$0 a month on the Free plan, and US$0 a month after moving to the Paid plan.** Move to design (b) when one of the triggers below fires.
+**What changed.** This document first recommended design (d), the on-demand function with no poller, and that was built and deployed on 23 December 2026. The user then chose design (b), with a public App Store release in mind: the publisher should see one steady poller however many people use the app. Design (b) is now built on top of (d), which stays selectable.
 
-**Status.** Research, written before anything was built. The function has since been built and deployed; see the next section. Every source was read on 23 December 2026. Numbers in square brackets refer to [Sources](#sources). `[unverified]` marks what I could not confirm; the full list is at the end.
+**What is still open.** Design (b) was deployed on 23 December 2026 and works. The account's concurrency quota is 10, so Lambda refuses any flood guard until the quota is raised [41]; until then a flood could cost about US$58 a day.
 
-## Recommended design
+**Status.** The research below was written before anything was built, and every source was read on 23 December 2026. Numbers in square brackets refer to [Sources](#sources). `[unverified]` marks what I could not confirm; the full list is at the end. The built design, its table layout, its measured numbers and how to deploy it are in [`backend/README.md`](../backend/README.md).
 
-**Built and deployed.** The function is in [`backend/`](../backend/README.md) and has run in `ap-southeast-2` since 23 December 2026. Its contract replaces the sketch below: the app asks for whole trips, with no `stop` parameter. It also serves vehicle positions and service alerts.
-
-The account's concurrency quota turned out to be 10, so Lambda refuses any flood guard until the quota is raised [41]. Until then the quota is the only cap, and a flood could cost about US$58 a day. `backend/README.md` has the measurements and the steps to set the guard.
-
-`phone -> function URL -> Lambda -> upstream feed (cached in memory) -> small JSON`
-
-The app asks for the trips it is about to show:
+## Built design
 
 ```
-GET /v1/predictions?feed=1734&stop=6702&trips=1086155,1086160
-200 {"feed":1734,"as_of":1797990308,"predictions":[{"trip":"1086155","seq":14,"arrival":1797990361}]}
-409 {"feed":1735}
+phone -> function URL -> reader -> table
+                         schedule -> poller -> publisher's feeds -> table
 ```
 
-- `feed` is the bundle's `meta.feed_version`. The real-time feed does not carry it, so the function reads upstream's `version.txt`, as the pipeline does. It answers `409` when the two differ.
-- `as_of` is the feed's own timestamp. The app drops an answer that is too old and shows the timetable.
-- The function is not attached to a VPC, uses 512 MB on Arm, and logs one line per request.
+| Part | Job |
+|---|---|
+| Poller | "Fetch the publisher's feeds and store the latest copy, ready to serve." Runs once a minute. |
+| Table | "Hold the latest copy of each feed." One DynamoDB table in provisioned mode, 10 read and 10 write units a second. |
+| Reader | "Answer a phone from the table." The function and address that design (d) deployed. |
 
-Move to design (b) when any of these happens:
+- **Trip updates** are polled every minute and stored in 32 shards by trip id, so a request for a few trips reads a few small items.
+- **Alerts and the static feed version** are polled every fifth minute.
+- **Vehicle positions** are not polled, because a schedule cannot fire every 15 s. The reader fetches them when someone has a map open; a lease in the table lets only one reader copy fetch at a time.
+- **The reader never calls the publisher** for predictions, alerts or the version. It answers from the table whatever its age, and the app judges staleness from `as_of`.
+- **One setting chooses the mode:** `poller`, `on-demand` (design (d), unchanged) or `off`.
 
-- the app needs the server to watch trips whilst it is closed (push alerts);
-- more than about 50 people use it at once, so several function copies each fetch upstream;
-- the publisher asks for one steady poller.
+| What the build measured, on the feeds of 23 December 2026 | |
+|---|---|
+| Write units for one poll of trip updates | 99, which is 1.7 a second of the free 25 |
+| Read units for one request for 8 trips | 4.0 |
+| Read units a second with ten busy reader copies | 4.2 of the free 25 |
+| Requests to the publisher | One a minute, plus alerts and the version every five minutes, plus positions only while someone watches |
+| Age of a prediction | The publisher's own 0 to 60 s, plus up to about 70 s in the table and the reader's memory. Deployed, one request saw a feed 71 s old. |
 
-The HTTP contract stays the same; only where the function reads the feed changes.
+The HTTP contract is the one design (d) served: `/v1/predictions`, `/v1/vehicles` and `/v1/alerts`, described in `backend/README.md`. The sketch that stood here, with a `stop` parameter, was replaced before the first deployment.
 
 ## Design comparison
 
-"After" means on the Paid plan once credits are gone. Costs are for one to ten phones.
+"After" means on the Paid plan once credits are gone. Costs are for one to ten phones. This is the comparison as first written; design (b) as built differs in two ways: it shards by trip, and it does not poll vehicle positions.
 
 | | (a) Poller, S3, CloudFront | (b) Poller, DynamoDB, reader function | (c) One always-on instance | (d) On-demand function |
 |---|---|---|---|---|
 | Cost a month, Free plan | US$0 (US$0.29 of credits) | US$0 | US$0 (US$5 of credits) | US$0 |
 | Cost a month, after | US$0.30 at 60 s; US$0.55 at 30 s | US$0 | US$5 Lightsail; US$8.43 EC2 `t4g.nano` | US$0 |
 | Data age added to upstream's own 0 to 60 s | 0 to 60 s, plus CDN cache time | 0 to 60 s | A few seconds | None |
-| How the app asks | Downloads one whole-network file (38 KB gzipped) and filters it. Per-trip files cost too much. | The query above; the reader fetches the matching items | The query above | The query above |
+| How the app asks | Downloads one whole-network file (38 KB gzipped) and filters it. Per-trip files cost too much. | One request for the trips wanted; the reader fetches the matching items | One request for the trips wanted | One request for the trips wanted |
 | Upstream is down | Last file stays; app checks `as_of` | Last items stay; app checks `as_of` | Last copy stays in memory | Error, or the last copy if the function is still warm |
 | To operate | Function, schedule, bucket, distribution | Two functions, schedule, table | OS patches, process restarts, TLS certificate, an IP address | One function |
 | What upstream sees | One poller: 44,640 requests a month | One poller: 44,640 requests a month | One poller | At most one request per refresh per warm function copy; none when nobody is looking |
@@ -203,7 +206,7 @@ Guards, strongest first:
 
 ## Decisions to make
 
-1. Start with design (d), or build the poller (b) now? I recommend (d).
+1. Start with design (d), or build the poller (b) now? I recommended (d). **Decided:** (d) was built first, then (b).
 2. Have you held an AWS account before? If so you get no Free plan and no credits; the design still costs US$0.
 3. Use the new sign-up flow? I recommend it: it gives Sydney and the spend limit.
 4. Hand-written decoder, or the `protobuf` package? I recommend hand-written.

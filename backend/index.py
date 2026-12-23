@@ -1,19 +1,36 @@
-"""The Lambda entry point. A thin adapter between a function URL event and
-torrens_realtime.api: it reads three values from the event, writes one log line
-and turns the response into the shape Lambda expects.
+"""The Lambda entry points: thin adapters around torrens_realtime.
 
-The handler name is index.handler because the deploy template first creates the
-function with inline code, which CloudFormation always names index.py.
+    index.handler  the reader. Turns a function URL event into a call to the
+                   API, writes one log line and returns what Lambda expects.
+    index.poll     the poller. Runs once a minute from the schedule.
+
+Both live in index.py because the deploy template first creates each function
+with inline code, which CloudFormation always names index.py.
+
+The reader gets its feeds in the way TORRENS_MODE says:
+
+    poller     from the table the poller fills (needs TORRENS_TABLE)
+    on-demand  from upstream, fetched when a request needs them (the default)
+    off        not at all: every request is answered 503
 """
 
 import base64
 import gzip
+import calendar
 import json
+import os
+import re
 import time
 from typing import Callable
 
-from torrens_realtime.api import Api
-from torrens_realtime.upstream import AlertSource, FeedSource, VehicleSource, VersionSource, http_fetch
+from torrens_realtime.api import Api, Response
+from torrens_realtime.feeds import OnDemandFeeds
+from torrens_realtime.poller import Poller
+from torrens_realtime.store import DynamoStore
+from torrens_realtime.stored import POLL_SECONDS, StoredFeeds
+from torrens_realtime.upstream import http_fetch
+
+MODES = ("poller", "on-demand", "off")
 
 BASE_HEADERS = {
     "Content-Type": "application/json; charset=utf-8",
@@ -79,4 +96,70 @@ def _accepts_gzip(headers) -> bool:
     return False
 
 
-handler = make_handler(Api(*(source(http_fetch, time.time) for source in (VersionSource, FeedSource, VehicleSource, AlertSource))))
+class SwitchedOff:
+    """Stands in for the API when the backend is switched off."""
+
+    def handle(self, method: str, path: str, raw_query: str) -> Response:
+        return Response(503, {"error": "the service is switched off"}, {}, {})
+
+
+def make_api(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore):
+    """The API for the mode the environment asks for. An unknown mode is an
+    error at start-up, not a guess."""
+    mode = environ.get("TORRENS_MODE", "on-demand")
+    if mode == "on-demand":
+        return Api(OnDemandFeeds(fetch, clock))
+    if mode == "poller":
+        return Api(StoredFeeds(store_for(environ["TORRENS_TABLE"]), fetch, clock))
+    if mode == "off":
+        return SwitchedOff()
+    raise ValueError(f"TORRENS_MODE must be one of {', '.join(MODES)}")
+
+
+_SCHEDULED = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):\d\d(?:\.\d+)?Z")
+
+
+def scheduled_minute(event) -> int | None:
+    """The minute the schedule meant this run for, in minutes since 1970.
+
+    The schedule passes its own time, which is exact however late the run
+    starts. None when the event does not carry one.
+    """
+    match = _SCHEDULED.fullmatch(str(event.get("scheduled_time", ""))) if isinstance(event, dict) else None
+    if match is None:
+        return None
+    year, month, day, hour, minute = (int(part) for part in match.groups())
+    try:
+        return calendar.timegm((year, month, day, hour, minute, 0)) // POLL_SECONDS
+    except (ValueError, OverflowError):
+        return None
+
+
+def make_poll(poller: Poller, log: Callable[[str], None] = print, timer: Callable[[], float] = time.monotonic):
+    def poll(event, context):
+        started = timer()
+        minute = scheduled_minute(event)
+        try:
+            report = poller.run(minute)
+        except Exception as error:  # a bug must not print a traceback full of feed data
+            report = {"error": type(error).__name__}
+        failed = any(result not in ("stored", "skipped", "older copy") for result in report.values())
+        line = {"level": "ERROR" if failed else "INFO", "poll": minute, "ms": round((timer() - started) * 1000), **report}
+        log(json.dumps(line, separators=(",", ":")))
+        return report
+
+    return poll
+
+
+handler = make_handler(make_api(os.environ))
+
+
+def poll(event, context):
+    # Built on the first run, so the reader never pays for it.
+    global _poll
+    if _poll is None:
+        _poll = make_poll(Poller(http_fetch, time.time, DynamoStore(os.environ["TORRENS_TABLE"])))
+    return _poll(event, context)
+
+
+_poll = None

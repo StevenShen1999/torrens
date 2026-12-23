@@ -157,13 +157,18 @@ class VersionSource(_Source):
     url = VERSION_URL
 
     def _parse(self, body: bytes) -> int:
-        text = body.decode("ascii").strip()
-        if not (text.isdigit() and len(text) <= 9):
-            raise ValueError("version.txt is not a number")
-        return int(text)
+        return parse_version(body)
 
     def _fresh_until(self, version: int, now: float) -> float:
         return now + VERSION_TTL_SECONDS
+
+
+def parse_version(body: bytes) -> int:
+    """The number in version.txt. Raises ValueError if it is not one."""
+    text = body.decode("ascii").strip()
+    if not (text.isdigit() and len(text) <= 9):
+        raise ValueError("version.txt is not a number")
+    return int(text)
 
 
 def http_fetch(url: str) -> bytes:

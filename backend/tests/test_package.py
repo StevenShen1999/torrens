@@ -25,8 +25,13 @@ class PackageTests(unittest.TestCase):
                 "index.py",
                 "torrens_realtime/__init__.py",
                 "torrens_realtime/api.py",
+                "torrens_realtime/feeds.py",
                 "torrens_realtime/gtfsrt.py",
                 "torrens_realtime/plaintext.py",
+                "torrens_realtime/poller.py",
+                "torrens_realtime/shapes.py",
+                "torrens_realtime/store.py",
+                "torrens_realtime/stored.py",
                 "torrens_realtime/upstream.py",
             ],
         )
@@ -43,7 +48,10 @@ class PackageTests(unittest.TestCase):
     def test_the_zip_alone_is_enough_to_import_the_handler(self):
         # -I: no environment variables and no current directory on the path, so
         # the import can only be satisfied from inside the zip.
-        code = "import sys; sys.path.insert(0, sys.argv[1]); import index; print(callable(index.handler))"
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import index; "
+            "print(callable(index.handler) and callable(index.poll) and 'boto3' not in sys.modules)"
+        )
         result = subprocess.run(
             [sys.executable, "-I", "-c", code, str(self.zip_path)],
             capture_output=True,

@@ -14,6 +14,8 @@ usage: deploy.sh <aws-profile> [options]
   <aws-profile>               Name of the AWS CLI profile to deploy with. Required.
 
   --account ID                Stop unless the profile belongs to this 12-digit account.
+  --mode MODE                 Where the reader gets its feeds: poller (default),
+                              on-demand, or off (every request gets 503).
   --reserved-concurrency N    Flood guard: most copies running at once (default 1).
                               0 switches the function off. -1 sets no limit.
   --system-log-level LEVEL    WARN (default), INFO or DEBUG.
@@ -26,6 +28,7 @@ USAGE
 
 REGION=ap-southeast-2
 STACK=torrens-realtime
+MODE=poller
 RESERVED=1
 SYSTEM_LOG_LEVEL=WARN
 ACCOUNT=
@@ -41,6 +44,7 @@ case "$PROFILE" in "" | -*) usage ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --account) [ $# -ge 2 ] || usage; ACCOUNT=$2; shift 2 ;;
+    --mode) [ $# -ge 2 ] || usage; MODE=$2; shift 2 ;;
     --reserved-concurrency) [ $# -ge 2 ] || usage; RESERVED=$2; shift 2 ;;
     --system-log-level) [ $# -ge 2 ] || usage; SYSTEM_LOG_LEVEL=$2; shift 2 ;;
     --stack-name) [ $# -ge 2 ] || usage; STACK=$2; shift 2 ;;
@@ -51,6 +55,7 @@ while [ $# -gt 0 ]; do
 done
 
 [[ "$RESERVED" =~ ^(-1|[0-9]{1,3})$ ]] || { echo "deploy.sh: --reserved-concurrency must be -1 or a whole number" >&2; exit 2; }
+[[ "$MODE" =~ ^(poller|on-demand|off)$ ]] || { echo "deploy.sh: --mode must be poller, on-demand or off" >&2; exit 2; }
 [[ "$SYSTEM_LOG_LEVEL" =~ ^(WARN|INFO|DEBUG)$ ]] || { echo "deploy.sh: --system-log-level must be WARN, INFO or DEBUG" >&2; exit 2; }
 [[ -z "$ACCOUNT" || "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "deploy.sh: --account must be 12 digits" >&2; exit 2; }
 
@@ -61,14 +66,20 @@ unset AWS_REGION AWS_DEFAULT_REGION
 ZIP=$BUILD_DIR/function.zip
 aws_() { aws --profile "$PROFILE" --region "$REGION" "$@"; }
 
-echo "profile: $PROFILE   region: $REGION   stack: $STACK   reserved concurrency: $RESERVED"
+FIRST_POLL=$BUILD_DIR/first-poll.json
+PARAMETERS="Mode=$MODE ReservedConcurrency=$RESERVED SystemLogLevel=$SYSTEM_LOG_LEVEL"
+
+echo "profile: $PROFILE   region: $REGION   stack: $STACK   mode: $MODE   reserved concurrency: $RESERVED"
 
 if [ "$DRY_RUN" = 1 ]; then
   cat <<PLAN
 dry run: nothing was sent to AWS. A real run does this:
   aws --profile $PROFILE --region $REGION sts get-caller-identity --query Account --output text
   python3 $HERE/package.py $ZIP
-  aws --profile $PROFILE --region $REGION cloudformation deploy --stack-name $STACK --template-file $HERE/template.json --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --parameter-overrides ReservedConcurrency=$RESERVED SystemLogLevel=$SYSTEM_LOG_LEVEL
+  aws --profile $PROFILE --region $REGION cloudformation deploy --stack-name $STACK --template-file $HERE/template.json --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --parameter-overrides $PARAMETERS
+  aws --profile $PROFILE --region $REGION lambda update-function-code --function-name <PollerFunctionName output of the stack> --zip-file fileb://$ZIP
+  aws --profile $PROFILE --region $REGION lambda wait function-updated --function-name <PollerFunctionName output of the stack>
+  aws --profile $PROFILE --region $REGION lambda invoke --function-name <PollerFunctionName output of the stack> --payload {} --cli-binary-format raw-in-base64-out --query FunctionError --output text $FIRST_POLL    (mode poller only)
   aws --profile $PROFILE --region $REGION lambda update-function-code --function-name <FunctionName output of the stack> --zip-file fileb://$ZIP
   aws --profile $PROFILE --region $REGION lambda wait function-updated --function-name <FunctionName output of the stack>
 PLAN
@@ -83,9 +94,10 @@ if [ -n "$ACCOUNT" ] && [ "$found" != "$ACCOUNT" ]; then
   exit 1
 fi
 
-# 2. A first deploy that fails leaves a stack that must be deleted by hand, so
-#    check the one thing known to fail: Lambda keeps 100 units of concurrency
-#    unreserved, and a new account's quota can be lower than that.
+# 2. Check the one thing known to fail: Lambda keeps 100 units of concurrency
+#    unreserved, and a new account's quota can be lower than that. A first
+#    deploy that fails leaves a stack that must be deleted by hand; an update
+#    that fails is rolled back, with nothing gained.
 if ! status=$(aws_ cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text 2>/dev/null); then
   status=NONE
 fi
@@ -94,7 +106,7 @@ if [ "$status" = ROLLBACK_COMPLETE ]; then
   echo "  aws --profile $PROFILE --region $REGION cloudformation delete-stack --stack-name $STACK" >&2
   exit 1
 fi
-if [ "$status" = NONE ] && [ "$RESERVED" -gt 0 ]; then
+if [ "$RESERVED" -gt 0 ]; then
   unreserved=$(aws_ lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions --output text)
   if [ $((unreserved - RESERVED)) -lt 100 ]; then
     echo "deploy.sh: this account has $unreserved units of unreserved Lambda concurrency." >&2
@@ -108,23 +120,51 @@ fi
 # 3. Build the zip.
 python3 "$HERE/package.py" "$ZIP"
 
-# 4. Create or update the stack. On creation the function holds placeholder code.
+# 4. Create or update the stack in place. A new function holds placeholder
+#    code. An existing reader keeps its code, its name and its URL, and goes on
+#    answering as before until step 7.
+# shellcheck disable=SC2086  # PARAMETERS is a list of words on purpose
 aws_ cloudformation deploy \
   --stack-name "$STACK" \
   --template-file "$HERE/template.json" \
   --capabilities CAPABILITY_IAM \
   --no-fail-on-empty-changeset \
-  --parameter-overrides "ReservedConcurrency=$RESERVED" "SystemLogLevel=$SYSTEM_LOG_LEVEL"
+  --parameter-overrides $PARAMETERS
 
-# 5. Upload the real code straight to Lambda.
 output() {
   aws_ cloudformation describe-stacks --stack-name "$STACK" \
     --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" --output text
 }
+upload() {
+  aws_ lambda update-function-code --function-name "$1" --zip-file "fileb://$ZIP" \
+    --query CodeSha256 --output text
+  aws_ lambda wait function-updated --function-name "$1"
+}
+
+# 5. Upload the code to the poller.
+poller_name=$(output PollerFunctionName)
+upload "$poller_name"
+
+# 6. Fill the table now, so the reader never finds it empty. Stop before the
+#    reader changes if any feed could not be stored.
+if [ "$MODE" = poller ]; then
+  error=$(aws_ lambda invoke --function-name "$poller_name" --payload '{}' \
+    --cli-binary-format raw-in-base64-out --query FunctionError --output text "$FIRST_POLL")
+  echo "first poll: $(cat "$FIRST_POLL")"
+  if [ "$error" != None ] || ! python3 -c '
+import json, sys
+report = json.load(open(sys.argv[1]))
+sys.exit(0 if all(report.get(feed) == "stored" for feed in ("trip_updates", "service_alerts", "version")) else 1)
+' "$FIRST_POLL"; then
+    echo "deploy.sh: the first poll did not store every feed. The reader was left as it was." >&2
+    echo "Look at the poller's log, then run this again." >&2
+    exit 1
+  fi
+fi
+
+# 7. Upload the code to the reader. From here it answers in the chosen mode.
 function_name=$(output FunctionName)
-aws_ lambda update-function-code --function-name "$function_name" --zip-file "fileb://$ZIP" \
-  --query CodeSha256 --output text
-aws_ lambda wait function-updated --function-name "$function_name"
+upload "$function_name"
 
 url=$(output FunctionUrl)
-echo "deployed: ${url}v1/predictions?feed=<feed_version>&trips=<trip_id>,<trip_id>"
+echo "deployed in mode $MODE: ${url}v1/predictions?feed=<feed_version>&trips=<trip_id>,<trip_id>"

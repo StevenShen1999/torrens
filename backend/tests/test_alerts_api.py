@@ -221,7 +221,7 @@ class PlainTextTests(AlertsTestCase):
                 self.assertEqual(self.get("routes=286").status, 200)
 
     def test_the_text_is_converted_once_for_each_copy_of_the_feed(self):
-        import torrens_realtime.api as api
+        import torrens_realtime.shapes as api
 
         calls = []
         original = api.to_plain_text
@@ -288,8 +288,8 @@ class PeriodTests(AlertsTestCase):
     def test_the_publishers_sample_is_joined(self):
         import pathlib
 
-        from torrens_realtime.api import _alert
         from torrens_realtime.gtfsrt import decode_alerts
+        from torrens_realtime.shapes import alert as _alert
 
         sample = pathlib.Path(__file__).parent / "fixtures" / "service_alerts_2_alerts.pb"
         first, second = (_alert(alert) for alert in decode_alerts(sample.read_bytes()).alerts)
