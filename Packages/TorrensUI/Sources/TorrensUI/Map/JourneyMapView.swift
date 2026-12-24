@@ -68,6 +68,8 @@ private struct JourneyMap: View {
     @State private var position: MapCameraPosition
     /// Which way is up on the map, in degrees clockwise from north.
     @State private var heading = 0.0
+    /// Whether the map is zoomed in far enough to name the passing stops.
+    @State private var showsStopNames = false
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var mapScope
 
@@ -103,6 +105,24 @@ private struct JourneyMap: View {
                 MapPolyline(coordinates: walk.points.map(\.location))
                     .stroke(Color(RouteColors.mapWalk(onDarkMap: isDark)), style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [0.1, 8]))
             }
+            // Under the journey's own stops, which are larger and always
+            // named. These get their names once the map is zoomed in.
+            ForEach(model.approachStops) { stop in
+                Annotation(stop.name, coordinate: stop.coordinate.location, anchor: .center) {
+                    PassingDot(isOnApproach: true)
+                        .accessibilityHidden(true)
+                }
+                .annotationTitles(showsStopNames ? .automatic : .hidden)
+            }
+            ForEach(model.passingStops) { stop in
+                Annotation(stop.name, coordinate: stop.coordinate.location, anchor: .center) {
+                    PassingDot()
+                        // The service's screen lists them; here they would be
+                        // dozens of unnamed points for VoiceOver.
+                        .accessibilityHidden(true)
+                }
+                .annotationTitles(showsStopNames ? .automatic : .hidden)
+            }
             ForEach(Array(model.stops.enumerated()), id: \.element.id) { index, stop in
                 Annotation(stop.name, coordinate: stop.coordinate.location, anchor: .center) {
                     StopDot(role: stop.role)
@@ -133,6 +153,10 @@ private struct JourneyMap: View {
             // Vehicle arrows point along the ground, so they turn with the map.
             if abs(context.camera.heading - heading) > 0.5 {
                 heading = context.camera.heading
+            }
+            let isNear = JourneyMapModel.showsStopNames(latitudeSpan: context.region.span.latitudeDelta)
+            if isNear != showsStopNames {
+                showsStopNames = isNear
             }
         }
         .accessibilityIdentifier("map.view")
@@ -235,6 +259,19 @@ private struct StopDot: View {
             .padding(1)
             .background(isEnd ? Color.black : Color.white, in: Circle())
             .shadow(color: .black.opacity(0.3), radius: 1.5)
+    }
+}
+
+/// A stop the ride passes: a small white dot on the line. On the grey line
+/// of a vehicle still on its way, the ring is grey too.
+private struct PassingDot: View {
+    var isOnApproach = false
+
+    var body: some View {
+        Circle()
+            .fill(Color.white)
+            .overlay(Circle().strokeBorder(isOnApproach ? Color(white: 0.4) : Color.black.opacity(0.75), lineWidth: 1.5))
+            .frame(width: 9, height: 9)
     }
 }
 

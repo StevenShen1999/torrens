@@ -14,6 +14,8 @@ enum MapGeometry {
         var point: Coordinate
         /// The index of the line's point that comes just before `point`.
         var segment: Int
+        /// How far along the line `point` is, from the line's start.
+        var along: Double
     }
 
     static func metres(from a: Coordinate, to b: Coordinate) -> Double {
@@ -30,7 +32,8 @@ enum MapGeometry {
     /// Where the line passes the point twice, the first pass wins a tie.
     static func project(_ point: Coordinate, onto line: [Coordinate]) -> Projection? {
         guard let first = line.first else { return nil }
-        var best = Projection(metres: metres(from: point, to: first), point: first, segment: 0)
+        var best = Projection(metres: metres(from: point, to: first), point: first, segment: 0, along: 0)
+        var travelled = 0.0
         for (index, (a, b)) in zip(line, line.dropFirst()).enumerated() {
             let (bx, by) = offset(of: b, from: a)
             let (px, py) = offset(of: point, from: a)
@@ -39,9 +42,11 @@ enum MapGeometry {
             let nearest = Coordinate(
                 latitude: a.latitude + (b.latitude - a.latitude) * along, longitude: a.longitude + (b.longitude - a.longitude) * along)
             let distance = metres(from: point, to: nearest)
+            let length = lengthSquared.squareRoot()
             if distance < best.metres {
-                best = Projection(metres: distance, point: nearest, segment: index)
+                best = Projection(metres: distance, point: nearest, segment: index, along: travelled + length * along)
             }
+            travelled += length
         }
         return best
     }

@@ -29,10 +29,25 @@ import TorrensCore
         return ride
     }
 
-    private func model(_ ride: Departure, vehicleAt position: Coordinate?, path: @escaping @Sendable (Int, Int) -> [Coordinate] = straight) -> JourneyMapModel {
+    /// The trip's five stops, ids 9000 to 9004, each 8 metres east of the road.
+    private var calls: [StopCall] {
+        (0...4).map { index in
+            let time = adelaide(2027, 1, 5, 10, 11).addingTimeInterval(TimeInterval(index * 120))
+            return StopCall(sequence: index, stop: StopRef(id: 9000 + index, name: "Stop \(index)"), arrival: time, departure: time)
+        }
+    }
+
+    private func model(
+        _ ride: Departure, vehicleAt position: Coordinate?, path: @escaping @Sendable (Int, Int) -> [Coordinate] = straight, placed: Set<Int> = []
+    ) -> JourneyMapModel {
         let vehicles = position.map { [LiveVehicle(tripID: ride.tripID, coordinate: $0, bearing: 180, at: clock.now.addingTimeInterval(-20), label: "1234")] }
+        var timetable = FakeTimetable(pathBetween: path)
+        if !placed.isEmpty {
+            timetable.callList = calls
+            timetable.stopPositions = Dictionary(uniqueKeysWithValues: placed.map { (9000 + $0, Self.stop(Double($0), metresEast: 8)) })
+        }
         return JourneyMapModel(
-            journey: Journey(direct: ride), timetable: FakeTimetable(pathBetween: path), live: FakeLive(vehicleList: vehicles ?? []), now: clock.read,
+            journey: Journey(direct: ride), timetable: timetable, live: FakeLive(vehicleList: vehicles ?? []), now: clock.read,
             location: FakeLocationAuthority(), pause: gate.pause)
     }
 
@@ -115,6 +130,46 @@ import TorrensCore
         #expect(model.approaches.isEmpty)
     }
 
+    // MARK: The stops along the way in
+
+    @Test func theStopsBetweenTheVehicleAndTheUsersStopAreDrawn() async {
+        // The vehicle is between the stops at sequence 0 and 1; the user
+        // boards at 2. It has yet to pass the stop at 1.
+        let model = model(ride, vehicleAt: Self.stop(0.5), placed: [0, 1, 2, 3, 4])
+        await shown(model)
+
+        #expect(model.approachStops.map(\.name) == ["Stop 1"])
+        #expect(model.approachStops.map(\.id) == ["approach.0.1"])
+        // On the line, not at the kerb.
+        #expect(MapGeometry.metres(from: model.approachStops[0].coordinate, to: Self.stop(1)) < 0.5)
+        // The ride's own stops are a different list.
+        #expect(model.passingStops.map(\.name) == ["Stop 3"])
+    }
+
+    @Test func aVehicleAtTheFirstStopHasTheRestAhead() async {
+        // On the road north of the first stop, as on its way out of a depot.
+        let ride = ride
+        let model = model(ride, vehicleAt: Self.stop(0, metresEast: 20), placed: [0, 1, 2, 3, 4])
+        await shown(model)
+        #expect(model.approachStops.map(\.name) == ["Stop 1"])
+    }
+
+    @Test func aVehiclePastTheStopHasNoStopsAlongTheWayIn() async {
+        let model = model(ride, vehicleAt: Self.stop(3.2), placed: [0, 1, 2, 3, 4])
+        await shown(model)
+
+        #expect(model.approachStops.isEmpty)
+        #expect(model.passingStops.map(\.name) == ["Stop 3"])
+    }
+
+    @Test func aStopOnTheWayInWithoutAPositionIsLeftOut() async {
+        let model = model(ride, vehicleAt: Self.stop(0.5), placed: [0, 2, 3, 4])
+        await shown(model)
+
+        #expect(model.approaches.count == 1)
+        #expect(model.approachStops.isEmpty)
+    }
+
     // MARK: A route that comes back along the same road
 
     /// The trip runs south to the stop at sequence 2, turns, and comes back
@@ -182,6 +237,23 @@ import TorrensCore
         #expect(onto.point == Self.stop(1))
         #expect(abs(onto.metres - 556.6) < 2)
         #expect(MapGeometry.project(Self.stop(0), onto: []) == nil)
+    }
+
+    @Test func aProjectionSaysHowFarAlongTheLineItIs() throws {
+        let line = [Self.stop(0), Self.stop(1), Self.stop(2)]
+        // 0.01 degrees of latitude is about 1,113 metres.
+        #expect(abs(try #require(MapGeometry.project(Self.stop(1.25, metresEast: 80), onto: line)).along - 1391.5) < 2)
+        #expect(try #require(MapGeometry.project(Self.stop(-1), onto: line)).along == 0)
+        #expect(abs(try #require(MapGeometry.project(Self.stop(5), onto: line)).along - 2226.4) < 2)
+    }
+
+    @Test func stopNamesShowOnlyWhenZoomedIn() {
+        #expect(JourneyMapModel.showsStopNames(latitudeSpan: 0.005))
+        #expect(JourneyMapModel.showsStopNames(latitudeSpan: 0.02))
+        #expect(!JourneyMapModel.showsStopNames(latitudeSpan: 0.021))
+        #expect(!JourneyMapModel.showsStopNames(latitudeSpan: 0.06))
+        // A map that has not been laid out yet reports no span.
+        #expect(!JourneyMapModel.showsStopNames(latitudeSpan: 0))
     }
 
     @Test func aLineIsAsLongAsItsParts() {

@@ -40,6 +40,16 @@ struct MapStop: Identifiable, Equatable, Sendable {
     var spokenLabel: String { "\(name). \(summary)" }
 }
 
+/// A stop a ride calls at between the stop where the user boards and the
+/// one where they get off: a small dot without a name. The user has to
+/// ring the bell before their stop, so they need to see the ones before it.
+struct MapPassingStop: Identifiable, Equatable, Sendable {
+    /// The ride's position in the journey and the stop's in the trip.
+    var id: String
+    var name: String
+    var coordinate: Coordinate
+}
+
 /// A vehicle running one of the journey's rides.
 struct MapVehicle: Identifiable, Equatable, Sendable {
     var id: String
@@ -157,6 +167,19 @@ final class JourneyMapModel {
     /// An approach shorter than this, in metres, is not drawn: the vehicle
     /// is at the stop.
     static let shortestApproach = 50.0
+    /// A passing stop this near its ride's line, in metres, is drawn on the
+    /// line: a stop's own position is the kerb, a few metres to one side.
+    static let stopSnap = 60.0
+    /// The passing stops are named once the map shows no more than this
+    /// many degrees of latitude, about 2.2 km: further out there are too
+    /// many names for the space.
+    static let namedStopsSpan = 0.02
+
+    /// Whether a map showing `latitudeSpan` degrees from top to bottom is
+    /// zoomed in far enough to name the passing stops.
+    static func showsStopNames(latitudeSpan: Double) -> Bool {
+        latitudeSpan > 0 && latitudeSpan <= namedStopsSpan
+    }
 
     let journey: Journey
     let userLocation: UserLocation
@@ -165,6 +188,8 @@ final class JourneyMapModel {
     private(set) var isLoaded = false
     private(set) var lines: [MapLine] = []
     private(set) var stops: [MapStop] = []
+    /// The stops each ride calls at between its two ends, in order.
+    private(set) var passingStops: [MapPassingStop] = []
     /// The region that holds the whole journey. `nil` when nothing of it can
     /// be drawn.
     private(set) var region: MapRegion?
@@ -173,6 +198,9 @@ final class JourneyMapModel {
     /// boards its ride: the line from the vehicle to that stop, along the
     /// route. The `id` is the ride's position in the journey.
     private(set) var approaches: [MapLine] = []
+    /// The stops along `approaches`: the ones each vehicle has still to pass
+    /// before it reaches the stop where the user boards.
+    private(set) var approachStops: [MapPassingStop] = []
     /// What the map says it cannot show, most important first.
     private(set) var notes: [MapNote] = []
 
@@ -187,6 +215,9 @@ final class JourneyMapModel {
     /// first stop to the stop where the user boards. Missing for a ride
     /// boarded at the trip's first stop.
     private var leadIns: [Int: [Coordinate]] = [:]
+    /// By the ride's position in the journey: the stops along its lead-in,
+    /// each with how far along the lead-in it is, in metres.
+    private var leadInStops: [Int: [(stop: MapPassingStop, along: Double)]] = [:]
     /// When `reported` was received.
     private var reportedAt: Date?
     private var liveNote: MapNote?
@@ -241,6 +272,19 @@ final class JourneyMapModel {
                 positions[ride.alightStop.id] = last
             }
         }
+        // The stops each ride passes on the way, and the ones its vehicle
+        // passes before the user boards.
+        var between: [(leg: Int, call: StopCall)] = []
+        var earlier: [(leg: Int, call: StopCall)] = []
+        for (index, leg) in journey.legs.enumerated() {
+            guard case .ride(let ride) = leg, (paths[index]?.count ?? 0) > 1 else { continue }
+            let calls = (try? await timetable.calls(tripID: ride.tripID, serviceDate: ride.serviceDate)) ?? []
+            between += calls.filter { $0.sequence > ride.boardSequence && $0.sequence < ride.alightSequence }.map { (index, $0) }
+            earlier += calls.filter { $0.sequence < ride.boardSequence }.map { (index, $0) }
+        }
+        let wanted = (between + earlier).map(\.call.stop.id)
+        let passed = wanted.isEmpty ? [:] : ((try? await timetable.coordinates(ofStops: wanted)) ?? [:])
+
         // Where each ride's vehicle comes from before the user boards.
         var before: [Int: [Coordinate]] = [:]
         for (index, leg) in journey.legs.enumerated() {
@@ -273,6 +317,24 @@ final class JourneyMapModel {
         lines = drawn
         leadIns = before
         stops = placed
+        passingStops = between.compactMap { leg, call in
+            guard let position = passed[call.stop.id] else { return nil }
+            var coordinate = position
+            if let line = paths[leg], let onLine = MapGeometry.project(position, onto: line), onLine.metres <= Self.stopSnap {
+                coordinate = onLine.point
+            }
+            return MapPassingStop(id: "\(leg).\(call.sequence)", name: call.stop.name, coordinate: coordinate)
+        }
+        var along: [Int: [(stop: MapPassingStop, along: Double)]] = [:]
+        for (leg, call) in earlier {
+            // A stop away from the lead-in cannot be placed along it.
+            guard let position = passed[call.stop.id], let line = before[leg], let onLine = MapGeometry.project(position, onto: line),
+                onLine.metres <= Self.stopSnap
+            else { continue }
+            let stop = MapPassingStop(id: "approach.\(leg).\(call.sequence)", name: call.stop.name, coordinate: onLine.point)
+            along[leg, default: []].append((stop, onLine.along))
+        }
+        leadInStops = along
         region = MapRegion.fitting(drawn.flatMap(\.points) + placed.map(\.coordinate))
         hasNothingToDraw = drawn.isEmpty && placed.isEmpty
         isLoaded = true
@@ -394,6 +456,7 @@ final class JourneyMapModel {
     private func showVehicles(at date: Date) {
         var drawn: [MapVehicle] = []
         var ways: [MapLine] = []
+        var ahead: [MapPassingStop] = []
         for vehicle in reported {
             guard let tripID = vehicle.tripID, let index = journey.legs.indices.first(where: { ride(at: $0)?.tripID == tripID }),
                 let ride = ride(at: index)
@@ -402,25 +465,30 @@ final class JourneyMapModel {
             if let at = vehicle.at ?? reportedAt, date.timeIntervalSince(at) > Self.stalePositionAge { continue }
             guard !drawn.contains(where: { $0.id == vehicle.id }) else { continue }
             var marker = MapVehicle(id: vehicle.id, coordinate: vehicle.coordinate, bearing: vehicle.bearing, route: ride.route, headsign: ride.headsign)
-            if !ways.contains(where: { $0.id == index }), let way = approach(of: vehicle.coordinate, toRideAt: index, at: date) {
-                ways.append(MapLine(id: index, kind: .approach, points: way))
+            if !ways.contains(where: { $0.id == index }), let from = approach(of: vehicle.coordinate, toRideAt: index, at: date),
+                let leadIn = leadIns[index]
+            {
+                ways.append(MapLine(id: index, kind: .approach, points: MapGeometry.rest(of: leadIn, from: from)))
+                // The stops between the vehicle and the user's stop.
+                ahead += (leadInStops[index] ?? []).filter { $0.along > from.along }.map(\.stop)
                 marker.isApproaching = true
             }
             drawn.append(marker)
         }
         vehicles = drawn
         approaches = ways
+        approachStops = ahead
     }
 
-    /// The trip's line from a vehicle at `position` to the stop where the
-    /// user boards the ride, or `nil` when the vehicle is not on its way
-    /// there: it is past the stop, at it, or nowhere near the line.
+    /// Where a vehicle at `position` is on the trip's line towards the stop
+    /// where the user boards the ride, or `nil` when the vehicle is not on
+    /// its way there: it is past the stop, at it, or nowhere near the line.
     ///
     /// The feed gives a position and no stop, so this goes by which part of
     /// the trip's line the vehicle is on. Where both parts pass the same
     /// place, the clock decides: before the ride's timetabled departure the
     /// vehicle is taken to be still coming.
-    private func approach(of position: Coordinate, toRideAt index: Int, at date: Date) -> [Coordinate]? {
+    private func approach(of position: Coordinate, toRideAt index: Int, at date: Date) -> MapGeometry.Projection? {
         guard let ride = ride(at: index), let leadIn = leadIns[index],
             let before = MapGeometry.project(position, onto: leadIn), before.metres <= Self.lineTolerance
         else { return nil }
@@ -428,8 +496,7 @@ final class JourneyMapModel {
             if after.metres < before.metres - Self.sameRoad { return nil }
             if after.metres <= before.metres + Self.sameRoad, date >= ride.departure { return nil }
         }
-        let way = MapGeometry.rest(of: leadIn, from: before)
-        return MapGeometry.length(of: way) >= Self.shortestApproach ? way : nil
+        return MapGeometry.length(of: MapGeometry.rest(of: leadIn, from: before)) >= Self.shortestApproach ? before : nil
     }
 
     private func updateNotes() {
