@@ -35,7 +35,7 @@ public struct RootView: View {
     }
 }
 
-/// The screens the navigation stack can push.
+/// The screens the trips list leads to.
 enum Destination: Hashable {
     case board(SavedTrip)
     /// One journey, leg by leg.
@@ -102,9 +102,13 @@ struct AlertScope: Hashable {
 /// Everything after first run: the trips list and the screens it leads to.
 struct HomeView: View {
     @State private var session: TimetableSession
-    @State private var path: [Destination] = []
+    @State private var navigation = HomeNavigation()
+    /// Counts the changes other screens made to the saved trips, for the
+    /// list to load them again while it stays on screen.
+    @State private var tripChanges = 0
     @State private var absence = Absence()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
     private let store: SavedTripStore
     /// `nil` when no backend is set: screens then hide their live parts.
     private let live: (any LiveQuerying)?
@@ -123,39 +127,109 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            TripsListView(session: session, store: store, now: now)
-                .navigationDestination(for: Destination.self) { destination in
+        screens
+            .task { await openRequestedScreen() }
+            .onChange(of: scenePhase) { _, phase in
+                if absence.endsLong(with: phase, at: now()) { comeBack() }
+            }
+            .onChange(of: session.revision) {
+                // A journey, a service and a map are made of the replaced
+                // timetable's trip ids, which mean something else in the new
+                // one. Back to the board, which loads its journeys again.
+                navigation.path.removeAll { destination in
                     switch destination {
-                    case .board(let trip):
-                        BoardView(trip: trip, session: session, store: store, live: live, now: now)
-                    case .journey(let journey):
-                        JourneyDetailView(journey: journey, session: session, live: live, now: now)
-                    case .service(let departure):
-                        ServiceDetailView(departure: departure, session: session, live: live, now: now)
-                    case .map(let journey):
-                        JourneyMapView(journey: journey, session: session, live: live, now: now)
-                    case .alerts(let scope):
-                        AlertsView(scope: scope, live: live, now: now)
-                    case .about:
-                        AboutView(session: session, now: now)
+                    case .journey, .service, .map: true
+                    case .board, .alerts, .about: false
                     }
                 }
-        }
-        .task { await openRequestedScreen() }
-        .onChange(of: scenePhase) { _, phase in
-            if absence.endsLong(with: phase, at: now()) { comeBack() }
-        }
-        .onChange(of: session.revision) {
-            // A journey, a service and a map are made of the replaced
-            // timetable's trip ids, which mean something else in the new
-            // one. Back to the board, which loads its journeys again.
-            path.removeAll { destination in
-                switch destination {
-                case .journey, .service, .map: true
-                case .board, .alerts, .about: false
+            }
+            .onChange(of: navigation.column) {
+                // With both panes showing, the system may say the list is
+                // in front. That is for the app to say.
+                if sizeClass == .regular { navigation.showBothPanes() }
+            }
+            .onChange(of: sizeClass) {
+                if sizeClass == .regular { navigation.showBothPanes() }
+            }
+    }
+
+    /// The trips list beside what it opens where there is room for both,
+    /// and under it where there is not. Before iOS 27.1, the first version
+    /// with a screen that changes width, the list is the bottom of one
+    /// stack, as it always was.
+    @ViewBuilder private var screens: some View {
+        if #available(iOS 27.1, *) {
+            NavigationSplitView(preferredCompactColumn: column) {
+                TripsListView(session: session, store: store, now: now, changes: tripChanges, pane: pane)
+                    // No button to hide the list: it is how another trip
+                    // is chosen, and the button crowds out the title.
+                    .toolbar(removing: .sidebarToggle)
+            } detail: {
+                NavigationStack(path: $navigation.pushed) {
+                    Group {
+                        if let first = navigation.path.first {
+                            // A model is made once for each screen, so
+                            // another trip needs another screen.
+                            screen(first)
+                                .id(navigation.firstScreen)
+                        } else {
+                            ContentUnavailableView {
+                                Label("Choose a trip", systemImage: Symbol.noTrips.rawValue)
+                            } description: {
+                                Text("Its next departures show here.")
+                            }
+                            .accessibilityIdentifier("home.choose")
+                        }
+                    }
+                    .navigationDestination(for: Destination.self) { screen($0) }
                 }
             }
+        } else {
+            NavigationStack(path: $navigation.path) {
+                TripsListView(session: session, store: store, now: now, changes: tripChanges)
+                    .navigationDestination(for: Destination.self) { screen($0) }
+            }
+        }
+    }
+
+    /// The pane in front, as the split view reads it and as it reports it.
+    private var column: Binding<NavigationSplitViewColumn> {
+        Binding {
+            navigation.column
+        } set: { column in
+            navigation.systemChose(column)
+        }
+    }
+
+    /// How the list opens screens as one pane of the split view.
+    private var pane: TripsListPane {
+        TripsListPane(chosenTripID: navigation.chosenTripID, showsBeside: sizeClass == .regular) { destination in
+            navigation.open(destination)
+        } removed: { ids in
+            navigation.tripsRemoved(ids)
+        }
+    }
+
+    @ViewBuilder
+    private func screen(_ destination: Destination) -> some View {
+        switch destination {
+        case .board(let trip):
+            BoardView(trip: trip, session: session, store: store, live: live, now: now) { changed in
+                tripChanges += 1
+                // Not for the stack before iOS 27.1, where the board is
+                // itself on the path and another value is another screen.
+                if #available(iOS 27.1, *) { navigation.tripChanged(changed) }
+            }
+        case .journey(let journey):
+            JourneyDetailView(journey: journey, session: session, live: live, now: now)
+        case .service(let departure):
+            ServiceDetailView(departure: departure, session: session, live: live, now: now)
+        case .map(let journey):
+            JourneyMapView(journey: journey, session: session, live: live, now: now)
+        case .alerts(let scope):
+            AlertsView(scope: scope, live: live, now: now)
+        case .about:
+            AboutView(session: session, now: now)
         }
     }
 
@@ -165,8 +239,8 @@ struct HomeView: View {
     private func comeBack() {
         // A journey that ended a while ago has nothing left to show. Back to
         // the screen under it, usually the board, which lists what runs now.
-        let current = Destination.current(path, at: now())
-        if current.count != path.count { path = current }
+        let current = Destination.current(navigation.path, at: now())
+        if current.count != navigation.path.count { navigation.path = current }
         // An app left open for days would otherwise never hear of a new
         // timetable. The session decides whether it is time to ask.
         Task { await session.checkQuietly() }
@@ -178,14 +252,14 @@ struct HomeView: View {
     /// timetable (`TORRENS_PREVIEW=1`) and the mini bundle; with any other
     /// timetable nothing is found and nothing opens.
     private func openRequestedScreen() async {
-        guard path.isEmpty, let screen = ProcessInfo.processInfo.environment["TORRENS_OPEN"] else { return }
+        guard navigation.path.isEmpty, let screen = ProcessInfo.processInfo.environment["TORRENS_OPEN"] else { return }
         let found = try? await session.timetable.journeys(
             from: PreviewTimetable.kingStreet, to: PreviewTimetable.city, options: JourneyOptions(), after: now(), limit: 1)
         guard let journey = found?.first else { return }
         switch screen {
-        case "journey": path = [.journey(journey)]
-        case "map": path = [.map(journey)]
-        case "alerts": path = [.alerts(AlertScope(journey: journey))]
+        case "journey": navigation.open(.journey(journey))
+        case "map": navigation.open(.map(journey))
+        case "alerts": navigation.open(.alerts(AlertScope(journey: journey)))
         default: break
         }
     }

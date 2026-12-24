@@ -197,8 +197,15 @@ final class BoardModel {
     }
 
     /// Swaps origin and destination in place, in the saved trips too.
-    func reverse() async {
-        let reversed = trip.reversed()
+    /// - Parameter saved: Called with the reversed trip once it is saved,
+    ///   before its journeys are looked up.
+    func reverse(saved: (SavedTrip) -> Void = { _ in }) async {
+        var reversed = trip.reversed()
+        // The trips list may have moved the trip to another collection
+        // since the board opened: saving replaces the whole trip.
+        if let current = await store.all().first(where: { $0.id == trip.id }) {
+            reversed.collection = current.collection
+        }
         do {
             try await store.update(reversed)
         } catch {
@@ -206,6 +213,7 @@ final class BoardModel {
             return
         }
         trip = reversed
+        saved(reversed)
         routeSummary = TripText.routeSummary(filter: reversed.routeFilter, routes: [])
         routeNamesLoaded = false
         savedRoutesAreGone = false

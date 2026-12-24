@@ -286,6 +286,25 @@ import TorrensCore
         #expect(short.journeys.count == 1)
     }
 
+    @Test func reverseKeepsTheCollectionTheTripIsInNow() async throws {
+        let busTrip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.interchange)
+        let store = try await temporaryStore([busTrip])
+        let model = try await model(busTrip, FakeTimetable(), store: store)
+        await model.load()
+        // The trips list, on screen beside the board, files the trip.
+        try await store.setCollection("Work", forTrip: busTrip.id)
+
+        var told: [SavedTrip] = []
+        await model.reverse { told.append($0) }
+
+        let stored = await store.all()
+        #expect(stored.count == 1)
+        #expect(stored.first?.origin == PreviewTimetable.interchange)
+        #expect(stored.first?.collection == "Work")
+        #expect(model.trip.collection == "Work")
+        #expect(told == stored)
+    }
+
     @Test func reverseSwapsTheTripInPlace() async throws {
         let busTrip = SavedTrip(origin: PreviewTimetable.kingStreet, destination: PreviewTimetable.interchange, routeFilter: ["B1"])
         let store = try await temporaryStore([trainTrip, busTrip])

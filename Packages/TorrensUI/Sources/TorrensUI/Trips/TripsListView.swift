@@ -1,6 +1,19 @@
 import SwiftUI
 import TorrensCore
 
+/// How the trips list opens screens when it is one pane of a split view. A
+/// navigation link in the list does not reach the other pane's stack, so the
+/// list says what to open instead.
+struct TripsListPane {
+    /// The trip whose departures are open.
+    var chosenTripID: UUID?
+    /// Whether what the list opens shows beside it rather than over it.
+    var showsBeside: Bool
+    var open: (Destination) -> Void
+    /// Called with the ids of trips the list has deleted.
+    var removed: (Set<UUID>) -> Void
+}
+
 /// Home: the saved trips, with notices about the timetable above them.
 struct TripsListView: View {
     @State private var model: TripsListModel
@@ -18,11 +31,20 @@ struct TripsListView: View {
     private let session: TimetableSession
     private let store: SavedTripStore
     private let now: @Sendable () -> Date
+    private let changes: Int
+    private let pane: TripsListPane?
 
-    init(session: TimetableSession, store: SavedTripStore, now: @escaping @Sendable () -> Date) {
+    /// - Parameters:
+    ///   - changes: A count of the changes other screens made to the saved
+    ///     trips. The list loads them again when it goes up.
+    ///   - pane: Set when the list is one pane of a split view. Without it
+    ///     the list's rows are navigation links for the stack it is in.
+    init(session: TimetableSession, store: SavedTripStore, now: @escaping @Sendable () -> Date, changes: Int = 0, pane: TripsListPane? = nil) {
         self.session = session
         self.store = store
         self.now = now
+        self.changes = changes
+        self.pane = pane
         _model = State(initialValue: TripsListModel(session: session, store: store, now: now))
     }
 
@@ -44,7 +66,11 @@ struct TripsListView: View {
                                 .tint(.indigo)
                             }
                     }
-                    .onDelete { model.delete(at: $0, in: section) }
+                    .onDelete { offsets in
+                        let ids = Set(offsets.map { section.rows[$0].id })
+                        model.delete(at: offsets, in: section)
+                        pane?.removed(ids)
+                    }
                     .onMove { model.move(fromOffsets: $0, toOffset: $1, in: section) }
                 } header: {
                     if let name = section.name {
@@ -78,10 +104,8 @@ struct TripsListView: View {
         .navigationTitle("Trips")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                NavigationLink(value: Destination.about) {
-                    Label("About", systemImage: Symbol.about.rawValue)
-                }
-                .accessibilityIdentifier("trips.about")
+                aboutButton
+                    .accessibilityIdentifier("trips.about")
             }
             if !model.rows.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -125,11 +149,18 @@ struct TripsListView: View {
             Text(model.errorMessage ?? "")
         }
         // Runs when the list appears, when it comes back from another screen,
-        // and when a new timetable is installed.
-        .task(id: session.revision) {
+        // when a new timetable is installed, and when a screen beside the
+        // list has changed a trip.
+        .task(id: Loaded(revision: session.revision, changes: changes)) {
             await model.load()
             await session.checkQuietly()
         }
+    }
+
+    /// What the list's trips were last loaded for.
+    private struct Loaded: Equatable {
+        var revision: Int
+        var changes: Int
     }
 
     private var hasError: Binding<Bool> {
@@ -255,12 +286,63 @@ struct TripsListView: View {
 
     @ViewBuilder
     private func tripRow(_ row: TripRow) -> some View {
-        if row.isAvailable {
+        if let pane {
+            paneRow(row, in: pane)
+                .listRowBackground(isChosen(row, in: pane) ? RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(.systemFill)) : nil)
+                .accessibilityAddTraits(isChosen(row, in: pane) ? .isSelected : [])
+        } else if row.isAvailable {
             NavigationLink(value: Destination.board(row.trip)) {
                 TripRowView(row: row)
             }
         } else {
             TripRowView(row: row)
+        }
+    }
+
+    /// A row of the list as one pane of a split view.
+    @ViewBuilder
+    private func paneRow(_ row: TripRow, in pane: TripsListPane) -> some View {
+        if row.isAvailable {
+            Button {
+                // A navigation link does nothing while the list is edited.
+                guard !editMode.isEditing else { return }
+                pane.open(.board(row.trip))
+            } label: {
+                HStack(spacing: 8) {
+                    TripRowView(row: row)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    // With the departures over the list, the row looks like
+                    // the navigation link it stands in for.
+                    if !pane.showsBeside, !editMode.isEditing {
+                        Image(.disclose)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Color(.tertiaryLabel))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+        } else {
+            TripRowView(row: row)
+        }
+    }
+
+    /// Whether the row's departures are showing beside the list.
+    private func isChosen(_ row: TripRow, in pane: TripsListPane) -> Bool {
+        pane.showsBeside && pane.chosenTripID == row.id
+    }
+
+    @ViewBuilder private var aboutButton: some View {
+        if let pane {
+            Button {
+                pane.open(.about)
+            } label: {
+                Label("About", systemImage: Symbol.about.rawValue)
+            }
+        } else {
+            NavigationLink(value: Destination.about) {
+                Label("About", systemImage: Symbol.about.rawValue)
+            }
         }
     }
 

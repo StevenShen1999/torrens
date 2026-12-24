@@ -9,13 +9,21 @@ struct BoardView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let session: TimetableSession
     private let now: @Sendable () -> Date
+    private let tripChanged: (SavedTrip) -> Void
 
-    /// `RootView` creates the board with exactly these arguments.
-    /// - Parameter live: Live data, or `nil` without a backend: the board
-    ///   then shows the timetable alone.
-    init(trip: SavedTrip, session: TimetableSession, store: SavedTripStore, live: (any LiveQuerying)?, now: @escaping @Sendable () -> Date) {
+    /// - Parameters:
+    ///   - live: Live data, or `nil` without a backend: the board then
+    ///     shows the timetable alone.
+    ///   - tripChanged: Called with the saved trip as it now is, once the
+    ///     board has changed it and the change is saved. For a trips list
+    ///     that is on screen beside the board.
+    init(
+        trip: SavedTrip, session: TimetableSession, store: SavedTripStore, live: (any LiveQuerying)?, now: @escaping @Sendable () -> Date,
+        tripChanged: @escaping (SavedTrip) -> Void = { _ in }
+    ) {
         self.session = session
         self.now = now
+        self.tripChanged = tripChanged
         _model = State(initialValue: BoardModel(trip: trip, timetable: session.timetable, store: store, live: live, now: now))
     }
 
@@ -239,7 +247,7 @@ struct BoardView: View {
             .accessibilityValue(model.routeSummary)
             .accessibilityAddTraits(.isHeader)
             Button {
-                Task { await model.reverse() }
+                Task { await model.reverse(saved: tripChanged) }
             } label: {
                 // At accessibility sizes the button sits under the names,
                 // where there is room to say what it does.
