@@ -125,14 +125,20 @@ final class ServiceDetailModel {
         return rows[focus].id
     }
 
-    /// The row to bring to the top of the screen so that `focusRow` is in
-    /// view with the stop before it, which shows where the vehicle comes
-    /// from. `nil` when the focus is one of the first two stops: they are in
-    /// view as the screen opens.
+    /// The row to bring to the top of the screen: `focusRow`. `nil` when
+    /// that is the service's first stop, which is in view as the screen
+    /// opens, under the service's name.
     var scrollTarget: Int? {
-        let rows = rows
-        guard let focusRow, let index = rows.firstIndex(where: { $0.id == focusRow }), index >= 2 else { return nil }
-        return rows[index - 1].id
+        guard let focusRow, focusRow != rows.first?.id else { return nil }
+        return focusRow
+    }
+
+    /// What decides how tall each row is: 0 for a timetable time alone, 1
+    /// with a live time, 2 when the timetable time is kept beside it. When
+    /// live times arrive the rows above the user's stop grow, so the screen
+    /// has to find the stop again.
+    var rowShapes: [Int] {
+        rows.map { $0.live == nil ? 0 : ($0.replacedTime == nil ? 1 : 2) }
     }
 
     /// The backend is on a newer timetable than the service's: the screen

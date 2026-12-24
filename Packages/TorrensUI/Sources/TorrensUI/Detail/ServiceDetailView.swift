@@ -55,21 +55,16 @@ struct ServiceDetailView: View {
             .onScrollPhaseChange { _, phase in
                 if phase == .interacting { userHasScrolled = true }
             }
-            // Opens at the user's part of the trip, and moves on with the
+            // Opens with the user's stop at the top, and moves on with the
             // vehicle until the user scrolls for themself.
             .onChange(of: model.scrollTarget, initial: true) { _, target in
-                guard let target, !userHasScrolled, target != scrolledTo else { return }
-                let isFirst = scrolledTo == nil
-                scrolledTo = target
-                Task { @MainActor in
-                    // After the rows are laid out.
-                    await Task.yield()
-                    if isFirst {
-                        proxy.scrollTo(target, anchor: .top)
-                    } else {
-                        withAnimation { proxy.scrollTo(target, anchor: .top) }
-                    }
-                }
+                guard target != scrolledTo else { return }
+                settle(proxy, animated: scrolledTo != nil)
+            }
+            // Live times make rows taller. The ones above the user's stop
+            // push it down the screen, so it is put back at the top.
+            .onChange(of: model.rowShapes) {
+                settle(proxy, animated: false)
             }
             .onChange(of: scenePhase) { _, phase in
                 // Back after a long time: where the user left the screen is
@@ -79,18 +74,7 @@ struct ServiceDetailView: View {
                 guard absence.endsLong(with: phase, at: now()) else { return }
                 userHasScrolled = false
                 scrolledTo = nil
-                Task { @MainActor in
-                    // After the live model has dropped the times from before
-                    // the absence, which it does as it starts asking again.
-                    await Task.yield()
-                    let target = model.scrollTarget
-                    scrolledTo = target
-                    if let target {
-                        proxy.scrollTo(target, anchor: .top)
-                    } else {
-                        proxy.scrollTo(Self.topID, anchor: .top)
-                    }
-                }
+                settle(proxy, animated: false)
             }
         }
         .navigationTitle("Service")
@@ -117,6 +101,32 @@ struct ServiceDetailView: View {
             model.liveTimes?.retire()
         }
         .catchingUp(session, when: model.needsNewTimetable)
+    }
+
+    /// Brings the user's stop to the top of the screen, unless the user has
+    /// scrolled for themself. Without a stop to go to (the user boards at
+    /// the first one) it goes to the top.
+    private func settle(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard !userHasScrolled else { return }
+        Task { @MainActor in
+            // After the rows are laid out as they now are.
+            await Task.yield()
+            guard !userHasScrolled else { return }
+            let target = model.scrollTarget
+            scrolledTo = target
+            let move = {
+                if let target {
+                    proxy.scrollTo(target, anchor: .top)
+                } else if model.phase == .loaded {
+                    proxy.scrollTo(Self.topID, anchor: .top)
+                }
+            }
+            if animated {
+                withAnimation { move() }
+            } else {
+                move()
+            }
+        }
     }
 
     /// A block of content on the grouped background, as a list section is.

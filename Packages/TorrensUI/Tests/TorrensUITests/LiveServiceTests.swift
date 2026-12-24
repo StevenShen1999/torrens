@@ -91,17 +91,16 @@ import TorrensCore
 
         await model.load()
 
-        // The seventh stop, with the sixth above it at the top.
+        // The seventh stop, which goes to the top of the screen.
         #expect(model.focusRow == 6)
-        #expect(model.scrollTarget == 5)
+        #expect(model.scrollTarget == 6)
     }
 
-    @Test func aRideFromTheFirstStopsNeedsNoScrolling() async {
-        // Boarding at the second of five stops: in view as the screen opens.
+    @Test func aRideFromTheSecondStopOpensThereToo() async {
         let model = model(live: nil)
         await model.load()
         #expect(model.focusRow == 1)
-        #expect(model.scrollTarget == nil)
+        #expect(model.scrollTarget == 1)
     }
 
     @Test func onceTheVehicleHasLeftTheScreenFollowsItToTheNextStop() async {
@@ -113,7 +112,7 @@ import TorrensCore
 
         #expect(model.rows[6].isPassed)
         #expect(model.focusRow == 8)
-        #expect(model.scrollTarget == 7)
+        #expect(model.scrollTarget == 8)
 
         await finish(poll)
     }
@@ -127,9 +126,30 @@ import TorrensCore
 
         #expect(!model.rows[6].isPassed)
         #expect(model.focusRow == 6)
-        #expect(model.scrollTarget == 5)
+        #expect(model.scrollTarget == 6)
+        // The stops from the vehicle on have live times, two minutes late,
+        // so their rows are taller than they were on the timetable alone.
+        // Three of them are above the user's stop and push it down.
+        #expect(model.rowShapes == [0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2])
 
         await finish(poll)
+    }
+
+    @Test func withoutLiveTimesEveryRowIsATimetableRow() async {
+        let model = model(live: nil, calls: longCalls, ride: longRide)
+        await model.load()
+        #expect(model.rowShapes == Array(repeating: 0, count: 12))
+    }
+
+    @Test func aRideFromTheFirstStopNeedsNoScrolling() async {
+        var ride = longRide
+        ride.boardStop = longCalls[0].stop
+        ride.departure = longCalls[0].departure
+        let model = model(live: nil, calls: longCalls, ride: ride)
+        await model.load()
+
+        #expect(model.focusRow == 0)
+        #expect(model.scrollTarget == nil)
     }
 
     @Test func pastTheUsersStopTheScreenStaysOnWhereTheyGetOff() async {
@@ -140,7 +160,7 @@ import TorrensCore
         let poll = await appear(model)
 
         #expect(model.focusRow == 9)
-        #expect(model.scrollTarget == 8)
+        #expect(model.scrollTarget == 9)
 
         await finish(poll)
     }
