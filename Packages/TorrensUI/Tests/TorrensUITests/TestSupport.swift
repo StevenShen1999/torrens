@@ -100,6 +100,8 @@ struct FakeTimetable: TimetableQuerying {
     var journeyList: [Journey]?
     /// Returned for every leg when set.
     var pathPoints: [Coordinate]?
+    /// The line between two stop sequences of any trip, when set.
+    var pathBetween: (@Sendable (_ from: Int, _ to: Int) -> [Coordinate])?
     /// Returned for every line search when set.
     var lineList: [RouteInfo]?
     /// Returned as the stops of every line when set.
@@ -166,6 +168,7 @@ struct FakeTimetable: TimetableQuerying {
     }
 
     func path(tripID: Int, serviceDate: ServiceDate, from boardSequence: Int, to alightSequence: Int) async throws -> [Coordinate] {
+        if let pathBetween { return pathBetween(boardSequence, alightSequence) }
         if let pathPoints { return pathPoints }
         return try await base.path(tripID: tripID, serviceDate: serviceDate, from: boardSequence, to: alightSequence)
     }

@@ -81,6 +81,15 @@ private struct JourneyMap: View {
 
     var body: some View {
         Map(position: $position, scope: mapScope) {
+            // Under everything else: the way a vehicle has still to come.
+            ForEach(model.approaches) { approach in
+                MapPolyline(coordinates: approach.points.map(\.location))
+                    .stroke(Color(approachPalette.casing), style: StrokeStyle(lineWidth: 9, lineCap: .round, lineJoin: .round))
+            }
+            ForEach(model.approaches) { approach in
+                MapPolyline(coordinates: approach.points.map(\.location))
+                    .stroke(Color(approachPalette.line), style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+            }
             // Edges first, so no line is cut by the edge of the next one.
             ForEach(rides) { ride in
                 MapPolyline(coordinates: ride.line.points.map(\.location))
@@ -107,7 +116,7 @@ private struct JourneyMap: View {
                     VehicleMarker(vehicle: vehicle, mapHeading: heading)
                         .accessibilityElement()
                         .accessibilityLabel(vehicle.spokenLabel)
-                        .accessibilityValue(vehicle.spokenDirection ?? "")
+                        .accessibilityValue(vehicle.spokenValue)
                         .accessibilityIdentifier("map.vehicle.\(index)")
                 }
                 .annotationTitles(.hidden)
@@ -144,6 +153,8 @@ private struct JourneyMap: View {
             return Ride(line: line, palette: RouteColors.mapLine(colorHex: route.colorHex, onDarkMap: isDark))
         }
     }
+
+    private var approachPalette: MapLinePalette { RouteColors.mapApproach(onDarkMap: isDark) }
 
     private var walks: [MapLine] {
         model.lines.filter { $0.kind == .walk }

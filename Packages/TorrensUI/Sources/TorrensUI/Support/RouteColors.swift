@@ -107,6 +107,15 @@ extension RouteColors {
         return MapLinePalette(line: line, casing: shows ? blending : opposite)
     }
 
+    /// How to draw the way a vehicle has still to come before the user
+    /// boards: grey, so it reads as not part of the journey, with the edge
+    /// that separates it from roads.
+    static func mapApproach(onDarkMap: Bool) -> MapLinePalette {
+        onDarkMap
+            ? MapLinePalette(line: RGB(red: 0.62, green: 0.62, blue: 0.65), casing: darkCasing)
+            : MapLinePalette(line: RGB(red: 0.5, green: 0.5, blue: 0.53), casing: .white)
+    }
+
     /// The colour of a walk's dotted line on map tiles.
     static func mapWalk(onDarkMap: Bool) -> RGB {
         onDarkMap ? RGB(red: 0.88, green: 0.88, blue: 0.9) : RGB(red: 0.25, green: 0.25, blue: 0.28)
