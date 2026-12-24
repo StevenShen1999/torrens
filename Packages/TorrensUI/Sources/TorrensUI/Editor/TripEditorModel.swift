@@ -291,7 +291,9 @@ final class TripEditorModel {
         routeFilter = nil
     }
 
-    /// Adds or removes one route. Choosing none, or every one, means all.
+    /// Adds or removes one route. Choosing none means all. Choosing every one
+    /// stays a choice: it shows only their direct services, where "All
+    /// routes" also shows journeys with a change.
     func toggle(_ route: RouteInfo) {
         var selected = routeFilter ?? []
         if selected.contains(route.id) {
@@ -299,7 +301,7 @@ final class TripEditorModel {
         } else {
             selected.insert(route.id)
         }
-        routeFilter = selected.isEmpty || selected.count == routes.count ? nil : selected
+        routeFilter = selected.isEmpty ? nil : selected
     }
 
     // MARK: Save

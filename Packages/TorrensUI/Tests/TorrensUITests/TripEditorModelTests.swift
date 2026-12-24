@@ -357,7 +357,7 @@ import TorrensCore
         #expect(await store.all().first?.routeFilter == ["B1", "B1X"])
     }
 
-    @Test func choosingNoneOrEveryRouteMeansAll() async throws {
+    @Test func choosingNoRouteMeansAll() async throws {
         let model = model(FakeTimetable(routeList: severalRoutes), store: try await temporaryStore())
         await model.chooseOrigin(PreviewTimetable.kingStreet)
         await model.chooseDestination(PreviewTimetable.interchange)
@@ -366,13 +366,33 @@ import TorrensCore
         model.toggle(severalRoutes[0])
         #expect(model.routeFilter == nil)
 
-        for route in severalRoutes { model.toggle(route) }
-        #expect(model.routeFilter == nil)
-
         model.toggle(severalRoutes[2])
         #expect(model.routeFilter == ["S9"])
         model.selectAllRoutes()
         #expect(model.routeFilter == nil)
+    }
+
+    /// "All routes" also shows journeys with a change, so ticking every route
+    /// is not the same thing and must not turn into it.
+    @Test func choosingEveryRouteKeepsEachOneTicked() async throws {
+        let store = try await temporaryStore()
+        let model = model(FakeTimetable(routeList: severalRoutes), store: store)
+        await model.chooseOrigin(PreviewTimetable.kingStreet)
+        await model.chooseDestination(PreviewTimetable.interchange)
+
+        for route in severalRoutes { model.toggle(route) }
+
+        let everyRoute = Set(severalRoutes.map(\.id))
+        #expect(model.routeFilter == everyRoute)
+        #expect(severalRoutes.allSatisfy(model.isSelected))
+
+        // Unticking one leaves the others ticked.
+        model.toggle(severalRoutes[0])
+        #expect(model.routeFilter == everyRoute.subtracting([severalRoutes[0].id]))
+        model.toggle(severalRoutes[0])
+
+        #expect(await model.save())
+        #expect(await store.all().first?.routeFilter == everyRoute)
     }
 
     @Test func changingTheDestinationResetsTheRoutes() async throws {
