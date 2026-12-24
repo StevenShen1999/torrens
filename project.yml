@@ -58,11 +58,18 @@ targets:
         TorrensManifestURL: $(TORRENS_MANIFEST_URL)
         TorrensLiveURL: $(TORRENS_LIVE_URL)
         NSLocationWhenInUseUsageDescription: Torrens shows where you are on the map, next to your route. Your location stays on this device.
+        # The app's only encryption is the system's HTTPS and checksums, which
+        # are exempt. Saying so here spares answering it for every build
+        # uploaded to App Store Connect.
+        ITSAppUsesNonExemptEncryption: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.torrens.Torrens
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
+        # App/Assets.xcassets holds it. tools/make-icon.swift draws the
+        # placeholder that is there now.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   TorrensUITests:
     type: bundle.ui-testing
     platform: iOS

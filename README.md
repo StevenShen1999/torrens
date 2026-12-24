@@ -43,6 +43,8 @@ How the builder publishes is in [`backend/README.md`](backend/README.md).
 | `UITests/` | One UI smoke test of the whole app on the mini bundle |
 | `tools/journey-reference/` | Python reference journey planner, to check the Swift one against |
 | `tools/check-backend.sh` | Checks that a deployed live-data backend answers correctly |
+| `tools/testflight.sh` | Archives the app and uploads it to App Store Connect (see "TestFlight") |
+| `tools/make-icon.swift` | Draws the placeholder app icon |
 | `project.yml` | XcodeGen spec; `Torrens.xcodeproj` is generated, not committed |
 
 ## Commands
@@ -104,6 +106,44 @@ next feed version. Build the app again with `TORRENS_MANIFEST_URL` set.
 
 To check that the backend is answering, run `tools/check-backend.sh`. It reads
 the live-data address from `Local.xcconfig`, or takes it as an argument.
+
+## TestFlight
+
+`tools/testflight.sh` archives the Release build and uploads it to App Store
+Connect, where it becomes a TestFlight build:
+
+```bash
+tools/testflight.sh
+```
+
+| Option | What it does |
+|---|---|
+| `--archive-only` | Makes the archive and uploads nothing. Works with any team, so it is the way to try a change to the script. |
+| `--build NUMBER` | Sets the build number. It must be higher than every build uploaded before. The default is the time now in UTC, as `YYYYMMDDHHMM`. |
+| `--key-path`, `--key-id`, `--key-issuer` | Use an App Store Connect API key instead of the account signed in to Xcode |
+| `--dry-run` | Prints the commands and runs none |
+
+What it needs:
+
+- **A team in the Apple Developer Program**, as `DEVELOPMENT_TEAM` in
+  `Local.xcconfig`. A free personal team can archive but cannot upload.
+- **That team's account in Xcode** (Settings, Accounts), or an API key.
+- **An app record in App Store Connect** with the bundle id
+  `app.torrens.Torrens`.
+- **Both addresses in `Local.xcconfig`.** They are built into the app, so the
+  script stops if either is missing. Anyone with the build can read them out
+  of it.
+
+The script also stops if the archive has no app icon, which App Store Connect
+refuses. The version shown to testers is `MARKETING_VERSION` in `project.yml`.
+
+The icon in `App/Assets.xcassets` is a placeholder, drawn by
+`tools/make-icon.swift`. To change it, replace `icon-1024.png` with a square
+image of 1024 by 1024 without transparency.
+
+A build shows under TestFlight in App Store Connect once Apple has processed
+it. Internal testers (people on the team) can install it straight away; other
+testers need Apple's one-off beta review first.
 
 ## Launch environment variables
 
