@@ -11,6 +11,10 @@ struct TripsListView: View {
     @State private var naming: Naming?
     @State private var nameText = ""
     @State private var isMakingCollection = false
+    /// Whether the list is being edited. Held here rather than left to the
+    /// system's default, which drops out of editing for a moment whenever
+    /// the app leaves the foreground or returns: the rows then redraw.
+    @State private var editMode = EditMode.inactive
     private let session: TimetableSession
     private let store: SavedTripStore
     private let now: @Sendable () -> Date
@@ -108,6 +112,8 @@ struct TripsListView: View {
                 .accessibilityIdentifier("trips.add")
             }
         }
+        // After the toolbar, so that the Edit button there shares it.
+        .environment(\.editMode, $editMode)
         .sheet(isPresented: $isAddingTrip) {
             Task { await model.load() }
         } content: {
