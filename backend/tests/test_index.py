@@ -187,6 +187,10 @@ class HandlerTests(unittest.TestCase):
 
     def test_the_module_exposes_the_handler_lambda_calls(self):
         self.assertTrue(callable(index.handler))
+        self.assertTrue(callable(index.poll))
+        # The builder is made on its first run, so importing index does not load it.
+        self.assertTrue(callable(index.build))
+        self.assertIsNone(index._build)
 
 
 class SizedApi:

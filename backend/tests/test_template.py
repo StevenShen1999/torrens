@@ -3,14 +3,20 @@ resolve, and it carries the settings the design depends on."""
 
 import json
 import pathlib
+import re
 import unittest
 
 import index
+from torrens_realtime import hosting
 from torrens_realtime.stored import VEHICLES_KEY, VEHICLES_LEASE_KEY
 
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = BACKEND / "template.json"
 PSEUDO = {"AWS::NoValue", "AWS::Region", "AWS::AccountId", "AWS::StackName", "AWS::Partition"}
+MANIFEST_URL = {"Fn::Sub": "https://${Distribution.DomainName}/" + hosting.MANIFEST_KEY}
+# AWS's managed cache policy "CachingOptimizedForUncompressedObjects": the origin's
+# Cache-Control decides, between 1 s and a year; nothing but the path is in the cache key.
+CACHE_AS_THE_OBJECT_SAYS = "b2884449-e4de-46a7-ac36-70bc7f1ddd6d"
 
 
 def walk(node):
@@ -40,6 +46,19 @@ class TemplateTests(unittest.TestCase):
                 self.assertIn(node["Fn::GetAtt"][0], self.resources)
             if isinstance(node, dict) and "Fn::If" in node:
                 self.assertIn(node["Fn::If"][0], self.template["Conditions"])
+            if isinstance(node, dict) and "Fn::Sub" in node:
+                self.assertIsInstance(node["Fn::Sub"], str)  # the one-argument form: every name is the template's
+                for name in re.findall(r"\$\{([^}]+)\}", node["Fn::Sub"]):
+                    resource, dot, _ = name.partition(".")
+                    self.assertIn(resource, set(self.resources) if dot else names, name)
+
+    def test_nothing_in_the_template_names_an_account_or_a_place_on_the_internet(self):
+        text = TEMPLATE_PATH.read_text(encoding="utf-8")
+
+        self.assertIsNone(re.search(r"\b\d{12}\b", text))  # an account id
+        self.assertNotIn("cloudfront.net", text)
+        self.assertNotIn("lambda-url", text)
+        self.assertNotIn("BucketName", [key for r in self.resources.values() for key in r.get("Properties", {})])
 
     def test_function_settings(self):
         self.assertEqual(self.function["Runtime"], "python3.14")
@@ -143,19 +162,8 @@ class TemplateTests(unittest.TestCase):
                     "Action": ["dynamodb:PutItem", "dynamodb:GetItem"],
                     "Resource": {"Fn::GetAtt": ["HistoryTable", "Arn"]},
                 },
-                # The token that starts the timetable workflow: that one parameter, read only.
-                {
-                    "Effect": "Allow",
-                    "Action": "ssm:GetParameter",
-                    "Resource": {
-                        "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${FunctionName}/github-workflow-token"
-                    },
-                },
             ],
         )
-
-    def test_the_reader_cannot_read_the_workflow_token(self):
-        self.assertFalse([s for s in self.statements("Role") if "ssm" in json.dumps(s)])
 
     def test_the_reader_cannot_write_the_history(self):
         on_history = [s for s in self.statements("Role") if s["Resource"] == {"Fn::GetAtt": ["HistoryTable", "Arn"]}]
@@ -196,24 +204,29 @@ class TemplateTests(unittest.TestCase):
         self.assertLessEqual(parameters["TableReadUnits"]["Default"] + parameters["HistoryReadUnits"]["MaxValue"], 25)
         self.assertLessEqual(parameters["TableWriteUnits"]["Default"] + parameters["HistoryWriteUnits"]["MaxValue"], 25)
 
-    def test_both_functions_are_told_the_history_table(self):
+    def test_the_reader_and_the_poller_are_told_the_history_table(self):
         for function in ("Function", "PollerFunction"):
             variables = self.resources[function]["Properties"]["Environment"]["Variables"]
             self.assertEqual(variables["TORRENS_HISTORY_TABLE"], {"Ref": "HistoryTable"})
 
-    def test_the_schedule_may_start_the_poller_and_nothing_else(self):
+    def test_the_schedules_may_start_the_poller_and_the_builder_and_nothing_else(self):
         role = self.resources["SchedulerRole"]["Properties"]
 
         self.assertEqual(
             self.statements("SchedulerRole"),
-            [{"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": ["PollerFunction", "Arn"]}}],
+            [
+                {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": ["PollerFunction", "Arn"]}},
+                {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": {"Fn::GetAtt": ["BuilderFunction", "Arn"]}},
+            ],
         )
         (trust,) = role["AssumeRolePolicyDocument"]["Statement"]
         self.assertEqual(trust["Principal"], {"Service": "scheduler.amazonaws.com"})
         self.assertEqual(trust["Condition"], {"StringEquals": {"aws:SourceAccount": {"Ref": "AWS::AccountId"}}})
 
     def test_no_statement_uses_a_wildcard(self):
-        for role in ("Role", "PollerRole", "SchedulerRole"):
+        roles = [name for name, resource in self.resources.items() if resource["Type"] == "AWS::IAM::Role"]
+        self.assertEqual(roles, ["Role", "PollerRole", "SchedulerRole", "BuilderRole"])
+        for role in roles:
             for statement in self.statements(role):
                 with self.subTest(role=role, action=statement["Action"]):
                     actions = statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
@@ -283,10 +296,12 @@ class TemplateTests(unittest.TestCase):
                 "Variables": {
                     "TORRENS_TABLE": {"Ref": "Table"},
                     "TORRENS_HISTORY_TABLE": {"Ref": "HistoryTable"},
-                    "TORRENS_WORKFLOW_TOKEN_PARAMETER": {"Fn::Sub": "/${FunctionName}/github-workflow-token"},
+                    # Where the recorder reads the published timetable: the distribution, never a name written here.
+                    hosting.ENV_MANIFEST_URL: MANIFEST_URL,
                 }
             },
         )
+        self.assertEqual(hosting.ENV_MANIFEST_URL, "TORRENS_MANIFEST_URL")
         self.assertLess(poller["Timeout"], 60)  # a run must end before the next one starts
         self.assertEqual(poller["Role"], {"Fn::GetAtt": ["PollerRole", "Arn"]})
         self.assertEqual(poller["LoggingConfig"]["LogGroup"], {"Ref": "PollerLogGroup"})
@@ -326,16 +341,24 @@ class TemplateTests(unittest.TestCase):
         self.assertIs(by_action["lambda:InvokeFunction"]["InvokedViaFunctionUrl"], True)
 
     def test_only_free_resource_types_are_used(self):
+        # Free to have. What is used is charged past each service's free
+        # allowance; of these only the bucket's is not for good (S3's lasts a
+        # year), and a year of bundles is a few hundred megabytes.
         types = sorted(resource["Type"] for resource in self.resources.values())
 
         self.assertEqual(
             types,
             [
+                "AWS::CloudFront::Distribution",
+                "AWS::CloudFront::OriginAccessControl",
                 "AWS::DynamoDB::Table",
                 "AWS::DynamoDB::Table",
                 "AWS::IAM::Role",
                 "AWS::IAM::Role",
                 "AWS::IAM::Role",
+                "AWS::IAM::Role",
+                "AWS::Lambda::EventInvokeConfig",
+                "AWS::Lambda::Function",
                 "AWS::Lambda::Function",
                 "AWS::Lambda::Function",
                 "AWS::Lambda::Permission",
@@ -343,8 +366,205 @@ class TemplateTests(unittest.TestCase):
                 "AWS::Lambda::Url",
                 "AWS::Logs::LogGroup",
                 "AWS::Logs::LogGroup",
+                "AWS::Logs::LogGroup",
+                "AWS::S3::Bucket",
+                "AWS::S3::BucketPolicy",
+                "AWS::Scheduler::Schedule",
                 "AWS::Scheduler::Schedule",
             ],
+        )
+
+    # The timetable: a private bucket, a distribution in front of it, and the builder that fills it.
+
+    def test_the_bucket_is_private_named_by_cloudformation_and_outlives_the_stack(self):
+        bucket = self.resources["Bucket"]
+
+        self.assertEqual(
+            bucket["Properties"],
+            {
+                "PublicAccessBlockConfiguration": {
+                    "BlockPublicAcls": True,
+                    "BlockPublicPolicy": True,
+                    "IgnorePublicAcls": True,
+                    "RestrictPublicBuckets": True,
+                }
+            },
+        )
+        # Old bundles are kept, whatever happens to the stack.
+        # Kept when the stack is deleted or the bucket replaced, but not when
+        # the deploy that first makes it rolls back: that would leave an empty bucket behind.
+        self.assertEqual((bucket["DeletionPolicy"], bucket["UpdateReplacePolicy"]), ("RetainExceptOnCreate", "Retain"))
+
+    def test_only_the_distribution_may_read_the_bucket_and_it_may_do_nothing_else(self):
+        policy = self.resources["BucketPolicy"]["Properties"]
+
+        self.assertEqual(policy["Bucket"], {"Ref": "Bucket"})
+        self.assertEqual(
+            policy["PolicyDocument"]["Statement"],
+            [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"Service": "cloudfront.amazonaws.com"},
+                    "Action": "s3:GetObject",
+                    "Resource": {"Fn::Sub": "${Bucket.Arn}/*"},
+                    # Any distribution of any account is this principal; the condition names ours.
+                    "Condition": {
+                        "StringEquals": {
+                            "AWS:SourceArn": {"Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"}
+                        }
+                    },
+                }
+            ],
+        )
+        self.assertEqual([r for r in self.resources.values() if r["Type"] == "AWS::S3::BucketPolicy"], [self.resources["BucketPolicy"]])
+
+    def test_the_distribution_signs_its_requests_to_the_bucket(self):
+        control = self.resources["OriginAccessControl"]["Properties"]["OriginAccessControlConfig"]
+        (origin,) = self.resources["Distribution"]["Properties"]["DistributionConfig"]["Origins"]
+
+        self.assertEqual((control["OriginAccessControlOriginType"], control["SigningBehavior"], control["SigningProtocol"]), ("s3", "always", "sigv4"))
+        # At most 64 characters, even with the longest name that leaves room for "-builder" in a function's 64.
+        self.assertLessEqual(len(control["Name"]["Fn::Sub"].replace("${FunctionName}", "x" * 56)), 64)
+        self.assertEqual(
+            origin,
+            {
+                "Id": "bucket",
+                # The bucket's own address in its region, not a website endpoint: only that takes signed requests.
+                "DomainName": {"Fn::GetAtt": ["Bucket", "RegionalDomainName"]},
+                "OriginAccessControlId": {"Fn::GetAtt": ["OriginAccessControl", "Id"]},
+                # CloudFormation wants this present and empty when an access control is used.
+                "S3OriginConfig": {"OriginAccessIdentity": ""},
+            },
+        )
+
+    def test_the_distribution_serves_https_reads_and_caches_as_each_object_says(self):
+        config = self.resources["Distribution"]["Properties"]["DistributionConfig"]
+
+        self.assertIs(config["Enabled"], True)
+        self.assertEqual(
+            config["DefaultCacheBehavior"],
+            {
+                "TargetOriginId": "bucket",
+                "ViewerProtocolPolicy": "https-only",  # plain HTTP is refused, not redirected
+                "AllowedMethods": ["GET", "HEAD"],
+                # The builder sets Cache-Control on each object: a minute for the manifest, a year for a bundle.
+                "CachePolicyId": CACHE_AS_THE_OBJECT_SAYS,
+                # A bundle is checked against the manifest's hash: every file goes out as it was stored.
+                "Compress": False,
+            },
+        )
+        # The app's users are in Adelaide. Only this price class has edge locations in Australia.
+        self.assertEqual(config["PriceClass"], "PriceClass_All")
+        for extra in ("Logging", "WebACLId", "Aliases", "ViewerCertificate", "CacheBehaviors", "CustomErrorResponses", "DefaultRootObject"):
+            self.assertNotIn(extra, config)
+
+    def test_the_builder_function(self):
+        builder = self.resources["BuilderFunction"]["Properties"]
+
+        self.assertEqual((builder["Runtime"], builder["Architectures"], builder["MemorySize"], builder["Timeout"]), ("python3.14", ["arm64"], 2048, 240))
+        self.assertEqual(builder["Handler"], "index.build")
+        self.assertTrue(callable(index.build))
+        self.assertEqual(builder["FunctionName"], {"Fn::Sub": "${FunctionName}-builder"})
+        self.assertEqual(
+            builder["Environment"],
+            {"Variables": {hosting.ENV_BUCKET: {"Ref": "Bucket"}, hosting.ENV_TABLE: {"Ref": "Table"}}},
+        )
+        self.assertEqual((hosting.ENV_BUCKET, hosting.ENV_TABLE), ("TORRENS_BUCKET", "TORRENS_TABLE"))
+        self.assertEqual(builder["Role"], {"Fn::GetAtt": ["BuilderRole", "Arn"]})
+        self.assertEqual(builder["LoggingConfig"]["LogGroup"], {"Ref": "BuilderLogGroup"})
+        self.assertEqual(builder["LoggingConfig"]["LogFormat"], "JSON")
+        group = self.resources["BuilderLogGroup"]["Properties"]
+        self.assertEqual(group, {"LogGroupName": {"Fn::Sub": "/aws/lambda/${FunctionName}-builder"}, "RetentionInDays": 14})
+        # The account cannot reserve a copy for the builder: it holds a lease instead.
+        self.assertNotIn("ReservedConcurrentExecutions", builder)
+        for extra in ("VpcConfig", "Layers", "EphemeralStorage"):
+            self.assertNotIn(extra, builder)
+        # A build ends, and its lease runs out, before the schedule comes round again.
+        self.assertLess(builder["Timeout"], hosting.BUILD_LEASE_SECONDS)
+        self.assertLess(hosting.BUILD_LEASE_SECONDS, 300)
+
+    def test_the_builders_placeholder_code_runs_and_builds_nothing(self):
+        scope: dict = {}
+        exec(compile(self.resources["BuilderFunction"]["Properties"]["Code"]["ZipFile"], "index.py", "exec"), scope)
+
+        report = scope["build"]({}, None)
+
+        self.assertEqual(list(report), ["skipped"])
+        self.assertNotIn("build", report)  # so deploy.sh never takes it for a build
+
+    def test_the_builder_may_write_its_log_fill_the_bucket_and_hold_its_lease_and_nothing_else(self):
+        self.assertEqual(
+            self.statements("BuilderRole"),
+            [
+                {
+                    "Effect": "Allow",
+                    "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                    "Resource": {"Fn::GetAtt": ["BuilderLogGroup", "Arn"]},
+                },
+                # Read the published manifest, write a bundle and then the manifest. No delete: old bundles stay.
+                {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": {"Fn::Sub": "${Bucket.Arn}/*"}},
+                # Without this, reading a manifest that is not there yet is answered "access denied", not "not found".
+                {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": {"Fn::GetAtt": ["Bucket", "Arn"]}},
+                # Its two leases in the feed table (Store.take_lease), and no other item of it:
+                # the one a build holds, and the one that spaces out tries after a build.
+                {
+                    "Effect": "Allow",
+                    "Action": "dynamodb:PutItem",
+                    "Resource": {"Fn::GetAtt": ["Table", "Arn"]},
+                    "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [hosting.BUILD_LEASE_KEY, hosting.BUILD_RETRY_KEY]}},
+                },
+            ],
+        )
+        (trust,) = self.resources["BuilderRole"]["Properties"]["AssumeRolePolicyDocument"]["Statement"]
+        self.assertEqual(trust["Principal"], {"Service": "lambda.amazonaws.com"})
+
+    def test_only_the_builder_may_write_the_bucket(self):
+        for role in ("Role", "PollerRole", "SchedulerRole"):
+            for statement in self.statements(role):
+                actions = statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
+                self.assertFalse(any(action.startswith("s3:") for action in actions), role)
+
+    def test_the_schedule_runs_the_builder_every_five_minutes_in_every_mode(self):
+        schedule = self.resources["BuilderSchedule"]["Properties"]
+
+        self.assertEqual(schedule["ScheduleExpression"], "rate(5 minutes)")
+        self.assertEqual(schedule["FlexibleTimeWindow"], {"Mode": "OFF"})
+        # The app needs its timetable whatever the real-time mode is.
+        self.assertEqual(schedule["State"], "ENABLED")
+        self.assertNotEqual(schedule["Name"], self.resources["Schedule"]["Properties"]["Name"])
+        target = schedule["Target"]
+        self.assertEqual(target["Arn"], {"Fn::GetAtt": ["BuilderFunction", "Arn"]})
+        self.assertEqual(target["RoleArn"], {"Fn::GetAtt": ["SchedulerRole", "Arn"]})
+        self.assertEqual(json.loads(target["Input"]), {})  # the event builder.py expects from the schedule
+        self.assertEqual(target["RetryPolicy"], {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60})
+
+    def test_a_build_that_fails_is_not_run_again_before_the_next_one_is_due(self):
+        # The schedule starts the function asynchronously, and Lambda by itself
+        # runs a failed asynchronous call twice more. The next run is the retry.
+        retries = self.resources["BuilderRetries"]
+
+        self.assertEqual(retries["Type"], "AWS::Lambda::EventInvokeConfig")
+        self.assertEqual(
+            retries["Properties"],
+            {"FunctionName": {"Ref": "BuilderFunction"}, "Qualifier": "$LATEST", "MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60},
+        )
+
+    def test_the_outputs_deploy_sh_and_the_owner_read(self):
+        outputs = {name: output["Value"] for name, output in self.template["Outputs"].items()}
+
+        self.assertEqual(
+            outputs,
+            {
+                "FunctionName": {"Ref": "Function"},
+                "FunctionUrl": {"Fn::GetAtt": ["Url", "FunctionUrl"]},
+                "PollerFunctionName": {"Ref": "PollerFunction"},
+                "TableName": {"Ref": "Table"},
+                "HistoryTableName": {"Ref": "HistoryTable"},
+                "BuilderFunctionName": {"Ref": "BuilderFunction"},
+                "BucketName": {"Ref": "Bucket"},
+                # The address the app is given. It exists only as a stack output.
+                "ManifestUrl": MANIFEST_URL,
+            },
         )
 
 

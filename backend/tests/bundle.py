@@ -11,7 +11,9 @@ import json
 import lzma
 import sqlite3
 
-from torrens_realtime.timetable import MANIFEST_URL
+# Where the tests' timetable is "published". The backend takes the address
+# from its environment (index.make_poller); nothing in it names a host.
+MANIFEST_URL = "https://timetable.example/published/manifest.json"
 
 T = 1_800_000_000
 DAY = 20270115  # the service day T falls in

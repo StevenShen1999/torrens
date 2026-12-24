@@ -5,6 +5,10 @@ Turns Adelaide Metro's GTFS feed into the two files the app downloads:
 
 Python 3.12 or newer, standard library only. Run every command from `pipeline/`.
 
+On AWS the builder runs this pipeline and publishes the two files: see
+[How the timetable is published](#how-the-timetable-is-published). The commands
+below are for a developer's machine.
+
 ```bash
 python3 -m torrens_pipeline check --manifest URL_OR_PATH   # is there a new feed version?
 python3 -m torrens_pipeline build --out DIR                # download, compile, validate, write
@@ -29,7 +33,7 @@ Prints the upstream feed version and whether it differs from the published one.
 
 ```bash
 python3 -m torrens_pipeline check \
-  --manifest https://github.com/OWNER/REPO/releases/latest/download/manifest.json
+  --manifest https://<distribution-domain>/manifest.json
 ```
 
 ```
@@ -48,7 +52,8 @@ manifest does not exist (HTTP 404 or no such file) or `--manifest` is absent.
 Any other failure to read the version or the manifest is an error, not "changed".
 
 When `$GITHUB_OUTPUT` is set, `check` appends `changed=true|false` and
-`version=<n>` to that file, so a workflow step can branch on it.
+`version=<n>` to that file. That is how a GitHub Actions step reads a result;
+nothing in this repository uses it any more.
 
 ## `build`
 
@@ -64,9 +69,10 @@ python3 -m torrens_pipeline build --zip google_transit.zip --out dist
 # An unzipped GTFS folder
 python3 -m torrens_pipeline build --gtfs-dir fixtures/gtfs-mini --out dist
 
-# As the workflow runs it: compare trip counts with the last release
+# Compare trip counts with the published manifest, and name the bundle by its path in the bucket
 python3 -m torrens_pipeline build --out dist \
-  --previous-manifest https://github.com/OWNER/REPO/releases/latest/download/manifest.json
+  --previous-manifest https://<distribution-domain>/manifest.json \
+  --bundle-url-base 'bundles/feed-{version}-v{schema}'
 ```
 
 | Flag | Meaning |
@@ -76,7 +82,7 @@ python3 -m torrens_pipeline build --out dist \
 | `--zip FILE` | Compile this GTFS zip. With neither flag, `build` downloads the latest zip. |
 | `--previous-manifest URL_OR_PATH` | The last published manifest, for the trip count comparison. |
 | `--max-trip-drop FRACTION` | Largest allowed fall in trips, stops or routes since the previous manifest. Default `0.3`. |
-| `--bundle-url-base URL` | Write `bundle.url` as this address plus the file name; `{version}` becomes the feed version and `{schema}` the bundle's schema version. Without it, `bundle.url` is the bare file name. |
+| `--bundle-url-base URL` | Write `bundle.url` as this address plus the file name; `{version}` becomes the feed version and `{schema}` the bundle's schema version. It may be a relative path: the published manifest uses `bundles/feed-{version}-v{schema}`. Without it, `bundle.url` is the bare file name. |
 | `--today YYYY-MM-DD` | Validate as if this were today in Adelaide. For trying the mini feed, which only covers early 2027. |
 
 `build` writes nothing into `--out` until validation passes. It writes the
@@ -93,7 +99,7 @@ for the same reason.
 
 When `$GITHUB_OUTPUT` is set, `build` appends `publish=true`,
 `version=<feed_version>`, `bundle=<file name>` and `schema=<schema_version>`, or `publish=false` and the
-version when there was nothing new.
+version when there was nothing new. Nothing in this repository uses it any more.
 
 ### Validation
 
@@ -112,8 +118,9 @@ version when there was nothing new.
 The comparison needs `stats` in the previous manifest. `build` skips it when the
 previous manifest does not exist or has no `stats`.
 
-If a real timetable change removes more than 30% of trips, run the workflow by
-hand (Actions, Timetable, Run workflow) with a higher `max_trip_drop`.
+If a real timetable change removes more than 30% of trips, stops or routes,
+run the builder by hand with a higher `max_trip_drop`: see "Run the builder by hand" in
+[`backend/README.md`](../backend/README.md).
 
 ### The zip is untrusted
 
@@ -221,8 +228,10 @@ On feed 1734 (45,412 trips, 1,895 shapes): 1,780 `shape` rows, 1,787
 }
 ```
 
-`bundle.url` is the bare file name. The app resolves it against the manifest's
-own URL, so the two files must sit side by side. The app ignores `stats`; the
+Here `bundle.url` is the bare file name, as a build without `--bundle-url-base`
+writes it: the two files must then sit side by side. In the published manifest
+it is a relative path, `bundles/feed-<version>-v<schema>/torrens-<version>.sqlite.xz`.
+The app resolves either against the manifest's own URL. The app ignores `stats`; the
 next `build` reads `trips`, `stops` and `routes` from it. `links` counts rows of
 the `link` table, `shapes` counts distinct route lines, and `trips_with_line`
 counts trips the app can draw along a line.
@@ -253,24 +262,32 @@ from a real feed instead (`build --out /tmp/torrens-dist`).
 To test an update, build a second feed version into the same folder. The
 manifest then names the new bundle.
 
-## The release workflow
+## How the timetable is published
 
-`.github/workflows/timetable.yml` runs every hour and on manual dispatch:
+The builder, a Lambda function in `backend/`, runs this pipeline on AWS. It
+looks every five minutes for a new feed version:
 
-`unit tests -> check -> build (if changed) -> gh release create feed-<version>-v<schema> --latest`
+`compare versions -> build (if one is due) -> bundle, then manifest -> S3 bucket -> CloudFront -> app`
 
-The app reads `https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json`
-(`TORRENS_MANIFEST_URL` in `project.yml`).
+A build is due when nothing is published, when the feed's version is greater
+than the published one, or when the published bundle is in an older format.
+The builder calls `build` with `--out`, `--bundle-url-base`, `--previous-manifest`
+when something is published, and `--max-trip-drop` when a run by hand gives one.
 
-- The repository must be public. On a private one that URL returns 404, and
-  every run would see "changed".
-- GitHub pauses scheduled workflows after 60 days without repository activity.
-- Create any other release in the repository with `--latest=false`. If another
-  release becomes "latest", the manifest URL returns 404 for every user.
-- The manifest names the bundle by its own release address
-  (`…/releases/download/feed-<version>-v<schema>/…`), so a download that began before a
-  newer release still finishes.
-- A refused or failed build publishes nothing. The previous release stays latest.
-- Scheduled runs start once the workflow file is on the default branch. Until
-  the first release exists, the app's first-run download fails with a
-  "not found" error.
+How it runs, what it logs and what is in the bucket are in
+[`backend/README.md`](../backend/README.md), under "How a new timetable gets
+published". What matters here:
+
+- **The pipeline travels in the function's zip.** `backend/package.py` packs
+  `pipeline/torrens_pipeline/*.py` and `schema/bundle.sql`. A change to either
+  reaches the published timetable only when `backend/deploy.sh` runs again.
+- **Nothing runs the unit tests before a publish.** The GitHub workflow that
+  built the timetable until 24 December 2026 did. Run them before a deploy.
+- After a refused or failed build the published manifest stays as it was. The
+  builder's log carries the reasons for a refusal, and the schedule waits half
+  an hour before it builds again.
+- The manifest names the bundle by a path that carries the feed version and
+  the schema version, so a download that began before a newer bundle was
+  published still finishes.
+- The app reads the manifest at `TORRENS_MANIFEST_URL`. The address is not in
+  this repository: see "Local settings" in the root `README.md`.

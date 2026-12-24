@@ -5,9 +5,9 @@ import tempfile
 import unittest
 
 from tests import bundle
-from tests.bundle import NOW
+from tests.bundle import MANIFEST_URL, NOW
 from tests.fakes import FakeClock, FakeUpstream
-from torrens_realtime.timetable import MANIFEST_TTL_SECONDS, MANIFEST_URL, Timetable, TimetableSource
+from torrens_realtime.timetable import MANIFEST_TTL_SECONDS, Timetable, TimetableSource
 
 
 class TimetableTestCase(unittest.TestCase):
@@ -26,7 +26,7 @@ class TimetableTestCase(unittest.TestCase):
         return files
 
     def source(self) -> TimetableSource:
-        return TimetableSource(self.upstream, self.clock, directory=self.work)
+        return TimetableSource(MANIFEST_URL, self.upstream, self.clock, directory=self.work)
 
 
 class TimetableTests(TimetableTestCase):

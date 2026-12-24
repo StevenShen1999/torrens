@@ -16,9 +16,11 @@ settings:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    # Where the app looks for the newest timetable: the latest release of the
-    # repository that runs .github/workflows/timetable.yml.
-    TORRENS_MANIFEST_URL: "https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json"
+    # Where the app looks for the newest timetable: the address of the
+    # manifest.json the builder publishes (see backend/README.md). Empty here
+    # on purpose: this repository is public and the address is not. Set it in
+    # Local.xcconfig; without it the app cannot download a timetable.
+    TORRENS_MANIFEST_URL: ""
     # The live-data backend (see backend/README.md): its address without a
     # path. Empty here on purpose: this repository is public and the address
     # is not. Set it in Local.xcconfig; without it the app is timetable only.

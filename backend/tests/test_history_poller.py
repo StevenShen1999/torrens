@@ -8,13 +8,13 @@ import unittest
 
 import index
 from tests import bundle, pb
-from tests.bundle import DAY, T
+from tests.bundle import DAY, MANIFEST_URL, T
 from tests.fakes import FakeClock, FakeUpstream, MemoryHistory, MemoryStore, stored_api
 from tests.test_recorder import listing
 from torrens_realtime.history import DayRecord
 from torrens_realtime.stored import HISTORY_STATE_KEY, SHARD_KEYS, VERSION_KEY
 from torrens_realtime.store import StoreError
-from torrens_realtime.timetable import MANIFEST_TTL_SECONDS, MANIFEST_URL
+from torrens_realtime.timetable import MANIFEST_TTL_SECONDS
 
 MINUTE = T // 60
 
@@ -39,7 +39,7 @@ class HistoryPollerTestCase(unittest.TestCase):
         self.copies += 1
         work = os.path.join(self.folder, f"tmp{self.copies}")
         os.mkdir(work)
-        environ = {"TORRENS_TABLE": "feeds", "TORRENS_HISTORY_TABLE": "history"}
+        environ = {"TORRENS_TABLE": "feeds", "TORRENS_HISTORY_TABLE": "history", "TORRENS_MANIFEST_URL": MANIFEST_URL}
         poller = index.make_poller(
             environ, fetch=self.upstream, clock=self.clock, store_for=lambda table: self.store,
             history_for=lambda table: self.history, fetch_bundle=self.upstream,
@@ -349,6 +349,22 @@ class NeverBreaksTests(HistoryPollerTestCase):
 
         self.assertEqual(json.loads(lines[1])["level"], "ERROR")
         self.assertEqual(report["trip_updates"], "stored")  # deploy.sh's first-poll check still passes
+
+    def test_without_a_manifest_address_nothing_is_recorded_and_nothing_is_fetched(self):
+        environ = {"TORRENS_TABLE": "feeds", "TORRENS_HISTORY_TABLE": "history"}
+        for address in (None, ""):
+            with self.subTest(address=address):
+                poller = index.make_poller(
+                    environ | ({"TORRENS_MANIFEST_URL": address} if address is not None else {}),
+                    fetch=self.upstream, clock=self.clock, store_for=lambda table: self.store,
+                    history_for=lambda table: self.history, fetch_bundle=self.upstream,
+                )  # fmt: skip
+
+                report = poller.run()
+
+                self.assertEqual(report["history"], "off: no manifest address")
+                self.assertEqual(report["trip_updates"], "stored")
+                self.assertEqual(self.upstream.count(MANIFEST_URL), 0)
 
     def test_without_a_history_table_the_poller_is_as_it_was(self):
         poller = index.make_poller({"TORRENS_TABLE": "feeds"}, fetch=self.upstream, clock=self.clock, store_for=lambda table: self.store)

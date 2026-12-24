@@ -11,6 +11,10 @@ table. The publisher sees one poller, however many people use the app. The
 poller also records how late each trip ran at each stop, and keeps that for a
 year.
 
+The backend also publishes the app's timetable. A builder looks every five
+minutes for a new static feed, builds the timetable bundle from it, and puts it
+in a private S3 bucket that a CloudFront distribution serves.
+
 Python 3.12 or newer, standard library only. Nothing here is deployed
 automatically. The research behind the design is in
 [`docs/realtime-backend-aws.md`](../docs/realtime-backend-aws.md).
@@ -26,6 +30,10 @@ flood guard**, because the account refuses one for now: see
 [The flood guard](#the-flood-guard). Its address is kept out of this
 repository.
 
+**The builder, the bucket and the distribution are not deployed yet.** They
+were written on 24 December 2026 and nothing of them has run on AWS: see
+[How a new timetable gets published](#how-a-new-timetable-gets-published).
+
 Real-time data: Adelaide Metro – Department for Infrastructure and Transport,
 South Australia, used under a Creative Commons Attribution licence. This project
 is not affiliated with Adelaide Metro. The three files in `tests/fixtures/` are
@@ -36,6 +44,8 @@ three trips, three vehicles and two alerts cut from those feeds on 23 December 2
 ```
 phone -> function URL -> reader -> table
                          schedule -> poller -> publisher's feeds -> table
+phone -> distribution -> bucket
+                         schedule -> builder -> publisher's static feed -> bucket
 ```
 
 | Part | Job |
@@ -43,6 +53,11 @@ phone -> function URL -> reader -> table
 | Poller | "Fetch the publisher's feeds and store the latest copy, ready to serve." Runs once a minute. |
 | Table | "Hold the latest copy of each feed." One DynamoDB table, 36 small items. No history. |
 | Reader | "Answer a phone from the table." The same function and address as before. |
+| Builder | "Publish a new timetable when the publisher has a new static feed." Runs every five minutes. |
+| Bucket | "Hold the published timetable." One private S3 bucket: the manifest and every bundle. |
+| Distribution | "Serve the bucket over HTTPS." One CloudFront distribution, the only way into the bucket. |
+
+The first three are described here. The builder, the bucket and the distribution are in [How a new timetable gets published](#how-a-new-timetable-gets-published).
 
 **The poller**
 
@@ -69,11 +84,13 @@ Result: at most one fetch of positions every 15 s across all reader copies, and 
 
 **Three modes.** One setting, `TORRENS_MODE`, which `deploy.sh --mode` sets:
 
-| Mode | The reader gets its feeds | The schedule |
+| Mode | The reader gets its feeds | The poller's schedule |
 |---|---|---|
 | `poller` (default) | From the table | Runs every minute |
 | `on-demand` | From the publisher, when a request needs them, as before the poller existed | Disabled |
 | `off` | Not at all: every request is answered `503` | Disabled |
+
+The builder's schedule runs in every mode: the app needs its timetable even when real time is off.
 
 Both `poller` and `on-demand` sit behind one interface (`torrens_realtime/feeds.py`) and give the same answer for the same feed. The local server uses `on-demand`.
 
@@ -140,8 +157,9 @@ A request for a few trips loads only the shards those trips fall in, never the w
 - A stop with no predicted arrival is not recorded. The publisher sends arrivals only.
 - Stops that passed before the poller first saw a trip are unknown and stay unrecorded.
 
-**The timetable** is this project's own published bundle (`schema/bundle.sql`). The poller reads the manifest at `https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json`, downloads the xz-compressed SQLite file it names, checks both SHA-256 values in the manifest, and keeps the file in `/tmp`.
+**The timetable** is this project's own published bundle (`schema/bundle.sql`). The poller reads the manifest over HTTPS at the address in its environment variable `TORRENS_MANIFEST_URL`: the one the app reads, on the distribution. It downloads the xz-compressed SQLite file the manifest names, checks both SHA-256 values in the manifest, and keeps the file in `/tmp`.
 
+- Without that address the poller records nothing, and its log line says `off: no manifest address`.
 - It accepts bundle schema 1 or 2 and reads `meta`, `trip`, `route`, `pattern_stop` and `timing_offset`.
 - It looks for a new manifest every five minutes.
 - **It queries the file; it does not load it.** The bundle is 11.7 MB with 45,412 trips. A trip's stops and times are read when the trip first appears (0.1 ms), and kept in memory while it runs.
@@ -166,44 +184,23 @@ A request for a few trips loads only the shards those trips fall in, never the w
 | What a new copy reads, once | 33 items: 17 read units |
 | Writes for each stop | None |
 
-**When the timetable version changes.** Upstream's `version.txt` moves to a new version before this project's next bundle is released. From the poll that sees the new version:
+**When the timetable version changes.** Upstream's `version.txt` moves to a new version before this project's next bundle is published. From the poll that sees the new version:
 
 1. Recording stops. The log line says `off: timetable 1734, upstream 1735`.
 2. The delays held for trips still running are written as they stand, under the old version.
-3. When the new bundle is released, recording starts again from nothing. The first poll only notes what is listed.
+3. When the new bundle is published, recording starts again from nothing. The first poll only notes what is listed.
 4. A trip recorded under both versions on one day keeps the newer record: the two number stops differently.
 
-The poller starts the timetable workflow when it sees the new version (next section), so each new static version costs a few minutes of history. Without the token for that, the workflow's own hourly schedule publishes the bundle, and the cost is an hour or two.
+So each new static version costs some minutes of history. By the timings in this document that is about eleven minutes at most, plus the build itself, when the schedule is not waiting:
 
-## How a new timetable gets published
-
-The app reads the timetable bundle that `.github/workflows/timetable.yml` builds. The reader answers `409` for any other feed version, so from the moment upstream changes its static feed until the app has the new bundle, the app has no live data.
-
-The poller reads upstream's version every five minutes. When it differs from the version of the published bundle, the poller starts the workflow through GitHub's API (`publisher.py`):
-
-| Log field `publish` | Meaning |
+| Wait | At most |
 |---|---|
-| absent | The published bundle is built from upstream's feed, or one of the two versions is not known |
-| `started` | GitHub accepted the request. The fields `published` and `upstream` give the two versions. |
-| `waiting` | An attempt was made lately: nothing is sent |
-| `no token` | The parameter is missing or empty. The workflow's hourly schedule still runs. |
-| `failed: 401` and other numbers | GitHub refused; the number is its status. `401`: the token is wrong or has run out. `403` or `404`: it may not start workflows in this repository. |
-| `failed: no answer` | GitHub did not answer in 8 seconds |
-| `failed: the token cannot be read` | Systems Manager refused or failed |
+| Until the builder's next run | 5 minutes |
+| The build and the upload | 24 s on AWS, seen once (feed 1735, 24 December 2026) |
+| While the distribution still serves the old manifest | 1 minute |
+| Until the poller next looks for a manifest | 5 minutes |
 
-After a start it waits 30 minutes before starting another for the same version; after anything else, 5 minutes. A started run is noted in the feed table (`publish.attempt`), so a new copy of the poller does not start a second one. A `failed` outcome makes the poll's log line an `ERROR`.
-
-### The token
-
-A fine-grained personal access token for the repository, with the repository permission **Actions: Read and write** and nothing else. It lives in one Systems Manager parameter, a `SecureString` under the account's default key:
-
-```bash
-read -rs TOKEN && aws --profile <aws-profile> --region ap-southeast-2 ssm put-parameter --name /torrens-realtime/github-workflow-token --type SecureString --overwrite --value "$TOKEN"; unset TOKEN
-```
-
-The command waits without a prompt: paste the token and press Return. Read that way, the token is not shown and does not go into the shell's history.
-
-The poller's role may read that one parameter and no other. The token is read when a run is started, never kept, and never logged: an outcome is one of the fixed words above. GitHub tokens of this kind last a year at most. When it runs out the log says `failed: 401` and the hourly schedule takes over until a new one is stored with the same command.
+When the schedule tried a build in the half hour before, it waits for that half hour to end first (see [The two leases](#the-two-leases)). The whole sequence has not been seen on AWS.
 
 ### The history table
 
@@ -244,6 +241,170 @@ One item for each trip on each service day.
 | Cost beyond the allowance | None is reached. Past 25 GB it would be US$0.285 a GB-month. |
 
 The table is provisioned at 10 read and 5 write units a second. With the feed table that makes 20 and 15 of the free 25 and 25.
+
+## How a new timetable gets published
+
+The builder builds the timetable bundle on Lambda and puts it in a private S3 bucket. A CloudFront distribution serves that bucket to the app and to the poller.
+
+**What changed on 24 December 2026.** A GitHub Actions workflow used to build the bundle and publish it as a GitHub Release. The repository is going private, and a private repository's releases cannot be downloaded without signing in. So the build and the hosting moved to AWS. The workflow, the poller's request that started it, and the GitHub token for that request are gone.
+
+`schedule -> builder -> pipeline -> bundle, then manifest -> bucket -> distribution -> app and poller`
+
+| Part | Job |
+|---|---|
+| Builder | "Publish a new bundle when the publisher has a new static feed." The entry point `index.build`; the code is `torrens_realtime/builder.py`. |
+| Pipeline | "Turn the publisher's feed into a bundle and a manifest, or refuse it." `pipeline/torrens_pipeline`, which travels in the function's zip beside `schema/bundle.sql`. See [`pipeline/README.md`](../pipeline/README.md). |
+| Bucket | "Hold the manifest and every bundle." It blocks all public access. Only the distribution may read it, and the builder is the only part that writes it. |
+| Distribution | "Serve the bucket over HTTPS." Its address is kept out of this repository, like the reader's. |
+
+### A run of the builder
+
+The builder runs every five minutes from its own schedule, in every mode: the app needs its timetable even when real time is off.
+
+The word in the last column is what follows `failed: ` when that step goes wrong.
+
+| Step | What the run does | It may end here with | If it goes wrong |
+|---|---|---|---|
+| 1 | Checks the event (see [Run the builder by hand](#run-the-builder-by-hand)) | | `event` |
+| 2 | Takes the names of the bucket and the table from the environment | | `settings` |
+| 3 | Reads the published manifest from the bucket. None there means build. | | `manifest` |
+| 4 | Reads the publisher's feed version | | `version` |
+| 5 | Loads the pipeline, on the first run of this copy of the function. Decides whether a build is due. | `nothing new` | `pipeline` |
+| 6 | From the schedule only: takes the retry lease | `waiting` | `lease` |
+| 7 | Takes the build lease | `busy` | `lease` |
+| 8 | Makes the work folder and saves the published manifest into it | | `disk` |
+| 9 | Runs the pipeline's `build` | `refused`, or `nothing new` | `pipeline` |
+| 10 | Reads what the pipeline wrote, and checks the bundle against its manifest | | `output` |
+| 11 | Uploads the bundle | | `bundle` |
+| 12 | Uploads the manifest, last, so it never names a bundle that is not there | `published` | `publish` |
+
+**A build is due** when one of these holds:
+
+- nothing is published;
+- the publisher's feed version is greater than the published one;
+- the published bundle is in an older format than the pipeline writes.
+
+A version number that goes back is `nothing new`: the app only ever moves to a higher version.
+
+**The routine run ends at step 5.** It reads the bucket once and the publisher's version file once, and takes no lease.
+
+**Step 9 can also find nothing new.** The publisher's version file can run ahead of the feed itself. The pipeline then writes nothing, and the run reports `nothing new`.
+
+### What a run reports
+
+A run returns a report, and logs it as one JSON line with `level` and `ms` in front:
+
+```json
+{"build": "published", "published": 1735, "upstream": 1735}
+```
+
+| `build` | Meaning |
+|---|---|
+| `published` | A new bundle and manifest are in the bucket |
+| `nothing new` | What is published is already built from the publisher's feed |
+| `waiting` | There is something to build, but the schedule tried a build in the last half hour. Nothing is downloaded. |
+| `busy` | Another build holds the build lease |
+| `refused` | The new feed failed the pipeline's checks. Nothing was published. |
+| `failed: <word>` | A step went wrong. The builder never raises: this is all it says. |
+
+- **`published`**, the field, is the feed version in the bucket after the run. It is `null` when nothing is published, or when the run ended before reading the manifest.
+- **`upstream`** is the publisher's feed version. It is `null` when the run ended before reading it.
+- **`problems`** comes with `refused`: the pipeline's reasons, at most six, each cut to 160 characters. A reason that holds a `/` or a `\` is left out. What the pipeline checks is under "Validation" in `pipeline/README.md`.
+- **`level`** is `ERROR` for a `failed` run and `INFO` for every other.
+
+| Log field `build` | What went wrong |
+|---|---|
+| `failed: event` | The event's `max_trip_drop` is not a fraction from 0 to 1, or its `force` is not `true` or `false` |
+| `failed: settings` | The environment does not name the bucket or the table |
+| `failed: manifest` | The published manifest could not be read from the bucket, or is not a JSON object |
+| `failed: version` | The publisher's feed version could not be read |
+| `failed: pipeline` | The pipeline could not be loaded, or its `build` ended in an error that is not a refusal: for one, the feed could not be downloaded |
+| `failed: lease` | The feed table could not be reached for a lease |
+| `failed: disk` | The work folder could not be made or written |
+| `failed: output` | What the pipeline wrote could not be read, or the bundle is not the one its manifest describes |
+| `failed: bundle` | The bundle could not be uploaded |
+| `failed: publish` | The manifest could not be uploaded. The new bundle is in the bucket, and the old manifest still stands. |
+| `failed: internal` | A bug. The line names the exception's type under `error`. |
+
+### The two leases
+
+Both are items in the feed table. The builder's role may write these two items there, and nothing else.
+
+| Lease | Lasts | Taken by | Job |
+|---|---|---|---|
+| `build.retry` | 1,770 s, half a minute under 30 minutes, so that the run six ticks later finds it run out | A scheduled run that has something to build, before it builds | "One build from the schedule every half hour." |
+| `build.lease` | 270 s | Every run that builds, by hand or from the schedule | "One build at a time." |
+
+- **After any build attempt the schedule waits half an hour** before it downloads the feed again, whatever the attempt ended in: published, refused, the feed not newer, a failure. Until then a scheduled run with something to build reports `waiting`.
+- **The retry lease comes first.** A scheduled run that is waiting never holds the build lease. A scheduled run that finds a build running takes the retry lease and then reports `busy`.
+- **The build lease outlasts the builder's 240 s timeout**, and has run out by the time the schedule comes round again.
+- Neither lease is given back when a build ends. Each runs out by itself.
+- A lease stands in for reserved concurrency, which the account's quota of 10 does not allow (see [The flood guard](#the-flood-guard)).
+
+**No run is repeated.** The schedule does not retry a run. `BuilderRetries` tells Lambda not to either: the scheduler starts a function asynchronously, and Lambda would run a failed call twice more by itself.
+
+### What is in the bucket
+
+| Key | Holds | `Cache-Control` | `Content-Type` |
+|---|---|---|---|
+| `manifest.json` | The manifest of the newest timetable | `public, max-age=60` | `application/json` |
+| `bundles/feed-<version>-v<schema>/torrens-<version>.sqlite.xz` | One bundle | `public, max-age=31536000, immutable` | `application/x-xz` |
+
+- The manifest names its bundle by that relative path. The app and the poller resolve it against the manifest's own address, so nothing in the bucket names a host.
+- A bundle's key carries its feed version and its format, so one key only ever holds one sequence of bytes. It may be cached for good, and a download that began before a newer bundle was published still finishes.
+- The manifest's key never changes, so it is cached for a minute.
+- Old bundles are kept. A bundle is about 2.3 MB, and about two a week add about 240 MB a year.
+- The bucket is kept if the stack is deleted.
+- These names, the headers and the leases are constants in `torrens_realtime/hosting.py`.
+
+**The distribution** answers `GET` and `HEAD` over HTTPS only. It uses AWS's managed cache policy for uncompressed objects, which keeps each object as long as the object's own `Cache-Control` says. Its price class is "all", so that edge locations in Australia are used.
+
+### The gap after a new feed
+
+The reader answers `409` for any feed version but upstream's. So from the moment the reader follows a new static feed until the app has the new bundle, the app has no live data. The app fetches the new bundle by itself on a `409`.
+
+| Wait | At most |
+|---|---|
+| Until the builder's next run | 5 minutes |
+| The build and the upload | 24 s on AWS, seen once (feed 1735, 24 December 2026). A build alone took about 7 s on a Mac. |
+| While the distribution still serves the old manifest | 1 minute |
+
+- The reader itself follows a new version up to about 6 minutes late (see [Timing rules](#timing-rules)), so the new bundle can be out before the first `409`.
+- **The gap is up to about half an hour longer when the schedule is waiting.** That happens when it tried a build in the half hour before: a feed that was refused, a failure, or a version file that ran ahead of the feed. A run by hand does not wait.
+- None of this has been seen on AWS.
+
+### Run the builder by hand
+
+Two events make a run "by hand":
+
+| Event | When to use it |
+|---|---|
+| `{"max_trip_drop": 0.5}` | A real timetable change lost more than 30% of its trips, stops or routes, and the pipeline refused it. The number is the largest fall to allow, from 0 to 1. |
+| `{"force": true}` | To build now and not after the schedule's half hour: after a failed build, say |
+
+```bash
+aws --profile <aws-profile> --region ap-southeast-2 lambda invoke --function-name torrens-realtime-builder --payload '{"max_trip_drop": 0.5}' --cli-binary-format raw-in-base64-out --cli-read-timeout 300 /tmp/torrens-build.json
+```
+
+```bash
+cat /tmp/torrens-build.json
+```
+
+- A run by hand neither waits for the retry lease nor takes it.
+- It still takes the build lease. So it reports `busy` for up to 270 s after any build started.
+- `force` does not build when nothing is new.
+- To publish the same feed again after a change to the pipeline, raise the pipeline's `SCHEMA_VERSION`: the bundle then gets a new key. Do not delete `manifest.json` to force it. That would write different bytes under a key that phones and the distribution may keep for a year, and the new manifest's checksum would never match them.
+- The payload `{}` is not a run by hand: it waits like the schedule's own runs.
+- `--cli-read-timeout 300` lets the AWS CLI wait for a build of up to 240 s. Its default is 60 s.
+- The file holds the run's report.
+
+### What the workflow did that nothing does now
+
+| The workflow | Now |
+|---|---|
+| Ran the pipeline's unit tests before each publish | Nothing runs them. Run them yourself before a deploy: `python3 -m unittest discover -s tests -t .` in `pipeline/`. |
+| Could be run from a web page with another `max_trip_drop` | The command above, which needs the AWS CLI and a profile |
+| Built with the pipeline on the default branch | The builder runs the pipeline that was in the zip at the last deploy. A change to `pipeline/` or `schema/bundle.sql` reaches the published timetable only when `deploy.sh` runs again. |
 
 ## Contract
 
@@ -527,14 +688,15 @@ For both routes a delay is the last prediction before the stop left the feed, no
 
 | Path | Job |
 |---|---|
-| `index.py` | Lambda entry points: `handler` for the reader, `poll` for the poller. Chooses the mode. |
+| `index.py` | Lambda entry points: `handler` for the reader, `poll` for the poller, `build` for the builder. Chooses the mode. |
 | `torrens_realtime/api.py` | The contract: routes, limits and status codes |
 | `torrens_realtime/shapes.py` | The shape of a stop, a vehicle and an alert in an answer |
 | `torrens_realtime/feeds.py` | The one interface the reader gets its feeds through, and the on-demand implementation |
 | `torrens_realtime/stored.py` | The other implementation: reads the table; holds the positions lease logic and the table layout |
 | `torrens_realtime/poller.py` | Fetches the feeds and stores them; then hands each poll to the recorder |
 | `torrens_realtime/recorder.py` | Decides which predictions become recorded delays, and when a trip is written |
-| `torrens_realtime/publisher.py` | Starts the timetable workflow on GitHub when upstream has a new static feed |
+| `torrens_realtime/builder.py` | Publishes the timetable when the publisher has a new static feed: runs the pipeline, then puts the bundle and the manifest in the bucket |
+| `torrens_realtime/hosting.py` | Where the timetable is published: the bucket's layout, the cache headers, the two leases, the outcome words, and the names the builder, the poller and the template share |
 | `torrens_realtime/timetable.py` | Downloads, checks and reads the timetable bundle |
 | `torrens_realtime/history.py` | The history record, its packing, the history table and the reader's side of it |
 | `torrens_realtime/adelaide.py` | Service days in Adelaide |
@@ -544,11 +706,11 @@ For both routes a delay is the last prediction before the stop left the feed, no
 | `torrens_realtime/plaintext.py` | Turns the HTML in alert text into plain text |
 | `torrens_realtime/local.py` | Serves the function on this machine, compression included; not uploaded |
 | `template.json` | CloudFormation template |
-| `package.py` | Builds the zip Lambda runs |
+| `package.py` | Builds the zip Lambda runs: this folder's code, the pipeline (`pipeline/torrens_pipeline/*.py`) and `schema/bundle.sql` |
 | `deploy.sh` | Deploys with the AWS CLI |
 | `tests/` | Unit tests; `tests/pb.py` builds protobuf bytes, `tests/bundle.py` builds a tiny timetable bundle and `tests/fakes.py` holds the in-memory tables |
 
-`boto3` is the only thing used that is not in the standard library. The Lambda runtime provides it; `store.py` imports it when a function first needs the table, and `publisher.py` when it first reads the token. It is never packaged and no test needs it.
+`boto3` is the only thing used that is not in the standard library. The Lambda runtime provides it; `store.py` imports it when a function first needs the table, and `builder.py` when a run first needs the bucket. It is never packaged and no test needs it.
 
 ## Test
 
@@ -580,7 +742,7 @@ Upstream's current version is at `https://gtfs.adelaidemetro.com.au/v1/static/la
 
 ## Deploy
 
-Needs bash, Python 3.12 or newer and the AWS CLI version 2. No SAM, Docker, Node or S3 bucket. The profile must be allowed to create an IAM role.
+Needs bash, Python 3.12 or newer and the AWS CLI version 2. No SAM, Docker or Node, and no bucket to deploy from. The profile must be allowed to create an IAM role, an S3 bucket and a CloudFront distribution.
 
 ```bash
 ./deploy.sh <aws-profile> --account <12-digit account id>
@@ -602,36 +764,65 @@ On the account as it is today, whose concurrency quota is 10, the command is:
 | `--system-log-level WARN`, `INFO` or `DEBUG` | Default `WARN` |
 | `--dry-run` | Print the commands; run none |
 
-What the script does, always in `ap-southeast-2`:
+What the script does, always in `ap-southeast-2`. It first clears any AWS credentials and region in the environment, so only the named profile is used. The steps are numbered as in the script's comments:
 
-1. Clears any AWS credentials and region in the environment, so only the named profile is used.
-2. Prints the account id, and stops if it is not the one given.
-3. Checks that the account allows the flood guard (see below), and stops if not.
-4. Builds `build/function.zip` from `index.py` and `torrens_realtime/`.
-5. Creates or updates the stack `torrens-realtime` from `template.json`, in place. A new function starts with placeholder code.
-6. Uploads the zip to the poller.
-7. In mode `poller`, runs the poller once, so the table is full before the reader looks at it. If that poll does not store every feed, the script stops here and the reader is left as it was.
-8. Uploads the zip to the reader. From this moment it answers in the chosen mode.
-9. Prints the URL.
+1. Prints the account id, and stops if it is not the one given.
+2. Checks that the account allows the flood guard (see below), and stops if not.
+3. Builds `build/function.zip` from `index.py`, `torrens_realtime/`, `pipeline/torrens_pipeline/*.py` and `schema/bundle.sql`. All three functions run this one zip.
+4. Creates or updates the stack `torrens-realtime` from `template.json`, in place. A new function starts with placeholder code.
+5. Uploads the zip to the builder.
+6. Runs the builder once, by hand (`{"force": true}`), so a first deploy does not leave the bucket empty until the schedule comes round, and a deploy that mends the builder builds at once. Prints `first build:` and the run's report.
+7. Uploads the zip to the poller.
+8. In mode `poller`, runs the poller once, so the table is full before the reader looks at it. If that poll does not store every feed, the script stops here and the reader is left as it was.
+9. Uploads the zip to the reader. From this moment it answers in the chosen mode. Prints the reader's URL and, after `timetable:`, the manifest's address.
+
+**What step 6 does with the first build:**
+
+| The first build reports | The script |
+|---|---|
+| `published` or `nothing new` | Goes on |
+| `busy`, and a timetable is still published | Goes on: the schedule's own run got there first and is building |
+| `refused`, and a timetable is still published | Goes on, and says which feed's timetable stays published |
+| `busy` or `refused`, and nothing is published | Stops: the bucket would be left empty. The code of the poller and the reader is left as it was. After `busy`, wait five minutes and run the script again. |
+| `failed: <word>`, or the function itself failed | Stops. The code of the poller and the reader is left as it was. |
+
+When the script stops here, the stack has already been updated: the new resources exist and the poller has its new setting. Only the code of the poller and the reader is held back, and both keep working on the code they had.
+
+**The manifest's address** is the last line the script prints, and the stack output `ManifestUrl`. It is the value of `TORRENS_MANIFEST_URL` in the app's `Local.xcconfig` (see the root `README.md`), and the template gives the same address to the poller. To read it again later:
+
+```bash
+aws --profile <aws-profile> --region ap-southeast-2 cloudformation describe-stacks --stack-name torrens-realtime --query "Stacks[0].Outputs[?OutputKey=='ManifestUrl'].OutputValue | [0]" --output text
+```
+
+The other two outputs the move added are `BuilderFunctionName` and `BucketName`.
 
 **The address does not change.** The reader, its URL and its two permissions keep their logical ids and names in the template, so CloudFormation updates them in place. A test pins this.
 
-**No request finds an empty table.** Until step 8 the reader runs the code it already had and answers as before. The first deploy of the poller is an update of a reader that fetches on demand: it goes on doing that through steps 5 to 7, about two minutes, and switches to the table only once the table is full.
+**No request finds an empty table.** Until step 9 the reader runs the code it already had and answers as before. A reader that fetches on demand goes on doing that through steps 4 to 8, and switches to the table only once the table is full. On the first deploy of the poller, which had no builder, that took about two minutes.
 
-**What to expect in the first two minutes of that deploy:**
+**What was seen in the first two minutes of that deploy**, with today's step numbers:
 
 | When | What you see |
 |---|---|
-| Step 5, a minute or two | CloudFormation creates the table, the poller, its roles and the schedule. The schedule starts; until step 6 it runs placeholder code that stores nothing. |
-| Step 7 | The line `first poll: {"trip_updates": "stored", "service_alerts": "stored", "version": "stored"}` |
-| Step 8, a few seconds | `deployed in mode poller:` and the address, the same one as before |
+| Step 4, a minute or two | CloudFormation creates the table, the poller, its roles and the schedule. The schedule starts; until step 7 it runs placeholder code that stores nothing. |
+| Step 8 | The line `first poll: {"trip_updates": "stored", "service_alerts": "stored", "version": "stored"}` |
+| Step 9, a few seconds | `deployed in mode poller:` and the address, the same one as before |
 | The next request | A cold start, slower than usual because the reader now loads `boto3`: 1.37 s when deployed. Then `200`, with the same body shape as before. |
 | Every minute after | The `as_of` of `/v1/predictions` moves forward by 60. The poller's log gains one line a minute, ending `"trip_updates":"stored"`. Deployed, the runs come 20 s past the minute. |
 | The first map request | The reader's log line says `"upstream":"fetched"`; for the next 15 s it says `"stored"` or `"cached"` |
 
+**What to expect of the first deploy with the builder.** Not yet seen on AWS.
+
+| When | What you see |
+|---|---|
+| Step 4 | CloudFormation creates the bucket, its policy, the distribution and the builder with its role, its log and its schedule. Expect the distribution to take some minutes; it has not been timed here. The builder's schedule starts at once; until step 5 it runs placeholder code that publishes nothing. |
+| Step 6 | The line `first build: {"build": "published", "published": <version>, "upstream": <version>}`. The first build on AWS took 24 s. |
+| Step 9 | `deployed in mode poller:` and the reader's address, then `timetable:` and the manifest's address |
+| Every five minutes after | The builder's log gains one line, `"build":"nothing new"` until the publisher has a new feed |
+
 **What to expect from the history in the first ten minutes.** The deploy command does not change. The first run of the new poller reads 33 items from the feed table once, to pick up what the last copy left.
 
-| | Before a timetable release exists (today) | Once a release exists and its feed version is upstream's |
+| | With no timetable published | With one published whose feed version is upstream's |
 |---|---|---|
 | The poller's log line, every minute | Gains `"history":"off: no timetable: the manifest cannot be fetched"`, at level INFO | Gains `"history":"recording"` with `"passed"`, `"written"` and `"open"` |
 | The first recording poll | | `"passed":0,"written":0,"open":0`: it only notes what is listed. The run that downloads the bundle takes a few seconds longer. |
@@ -642,11 +833,11 @@ What the script does, always in `ap-southeast-2`:
 | `GET /v1/history/detail?trip=<that trip>` | `200` with `"days": []` | `"days": []` until the trip ends, then one day |
 | The three live routes | Unchanged | Unchanged |
 
-- With a release whose version is not upstream's, the log says `"history":"off: timetable 1734, upstream 1735"`, with the two numbers.
-- A release that appears later is picked up within five minutes, without a deploy.
+- With a published timetable whose version is not upstream's, the log says `"history":"off: timetable 1734, upstream 1735"`, with the two numbers.
+- A timetable published later is picked up within about six minutes, without a deploy: the poller looks for a manifest every five, and the distribution caches one for a minute.
 - A trip that was mid-route when recording began is recorded from that point only.
 
-The stack holds thirteen resources:
+The stack holds 22 resources:
 
 | Resource | What it is |
 |---|---|
@@ -656,16 +847,29 @@ The stack holds thirteen resources:
 | `PollerFunction`, `PollerLogGroup` | The poller and its log |
 | `PollerRole` | The poller's role: write the feed table and read back what the last copy left, write the history table and read one record back to merge, write its own log |
 | `Schedule` | Runs the poller once a minute; disabled unless the mode is `poller` |
-| `SchedulerRole` | Lets the schedule start the poller, and nothing else |
+| `SchedulerRole` | Lets the two schedules start their functions, and nothing else |
 | `HistoryTable` | The delay history, provisioned, with a time-to-live on `expires`. The poller may write it and read one record back; the reader may only query it. It is kept if the stack is deleted. |
+| `Bucket` | The published timetable. It blocks all public access. It is kept if the stack is deleted. |
+| `BucketPolicy` | Lets the distribution read the bucket's objects, and nothing else |
+| `OriginAccessControl` | Signs the distribution's requests to the bucket |
+| `Distribution` | CloudFront in front of the bucket: the only way in for the app and the poller |
+| `BuilderFunction`, `BuilderLogGroup` | The builder and its log |
+| `BuilderRole` | The builder's role: read and write the bucket's objects, list the bucket, write the two lease items in the feed table, write its own log |
+| `BuilderSchedule` | Runs the builder every five minutes, in every mode, with no retries |
+| `BuilderRetries` | Tells Lambda not to run a failed call of the builder again |
+
+`BuilderRole` may list the bucket because S3 otherwise answers "access denied" for a key that is not there, and the first build could never start.
 
 | Setting | Value |
 |---|---|
-| Runtime, both functions | `python3.14` on arm64, 512 MB, no VPC |
-| Timeout | Reader 15 s; poller 50 s |
-| Logs | `/aws/lambda/torrens-realtime` and `/aws/lambda/torrens-realtime-poller`, kept 14 days |
+| Runtime, all three functions | `python3.14` on arm64, no VPC |
+| Memory | Reader and poller 512 MB; builder 2,048 MB |
+| Timeout | Reader 15 s; poller 50 s; builder 240 s |
+| Environment | Poller: `TORRENS_TABLE`, `TORRENS_HISTORY_TABLE`, `TORRENS_MANIFEST_URL`. Builder: `TORRENS_BUCKET`, `TORRENS_TABLE`. |
+| Logs | `/aws/lambda/torrens-realtime`, `/aws/lambda/torrens-realtime-poller` and `/aws/lambda/torrens-realtime-builder`, kept 14 days |
 | Reader's log | One JSON line per request: status, timing, bytes sent, counts. Never the feed, the query or an address. |
 | Poller's log | One JSON line per run: what happened to each feed, and timing. Never the feed. |
+| Builder's log | One JSON line per run: the outcome, the two feed versions and timing. Never the feed. |
 | Lambda's own START and REPORT lines | Off. `--system-log-level INFO` turns them on, to see billed time and cold starts. |
 
 ### The flood guard
@@ -690,7 +894,7 @@ To set the guard:
 
 Do both in one sitting. A raised quota without the guard raises the cap: at the usual quota of 1,000 the worst case would be a hundred times larger than it is today.
 
-**The poller shares the quota.** The reader and the poller draw on the same ten copies. A flood that keeps all ten busy can keep the poller from starting, and then that minute's poll is skipped and the table grows stale until the flood ends. A guard on the reader, once the quota allows one, also protects the poller.
+**The poller shares the quota.** The reader and the poller draw on the same ten copies. A flood that keeps all ten busy can keep the poller from starting, and then that minute's poll is skipped and the table grows stale until the flood ends. A guard on the reader, once the quota allows one, also protects the poller. The builder draws on the same ten: one copy for the length of a run, every five minutes.
 
 ## Switch back to on demand
 
@@ -698,7 +902,7 @@ Do both in one sitting. A raised quota without the guard raises the cap: at the 
 ./deploy.sh <aws-profile> --account <12-digit account id> --mode on-demand --reserved-concurrency -1
 ```
 
-The reader fetches from the publisher again, as it did before the poller, and the schedule is disabled. The table and the poller stay, unused and free. The address does not change. `--mode poller` switches back; the script fills the table again before it finishes.
+The reader fetches from the publisher again, as it did before the poller, and the poller's schedule is disabled. The table and the poller stay, unused and free. The builder goes on publishing the timetable. The address does not change. `--mode poller` switches back; the script fills the table again before it finishes.
 
 ## Switch everything off
 
@@ -707,7 +911,8 @@ The reader fetches from the publisher again, as it did before the poller, and th
 ```
 
 - Every request is answered `503 {"error": "the service is switched off"}`.
-- The schedule is disabled, so the poller stops. Nothing is fetched from the publisher and nothing is read or written in the table.
+- The poller's schedule is disabled, so the poller stops. Nothing is fetched from the publisher's real-time feeds, and neither the reader nor the poller touches the table.
+- **The builder keeps running.** Its schedule is on in every mode, so the timetable is still built and served, and the builder still reads the publisher's version file every five minutes.
 - The address does not change. `--mode poller` switches everything back on.
 - Requests still reach the function, so a flood still costs requests: at most US$1.73 a day on today's account, with next to no compute or data out.
 
@@ -719,7 +924,7 @@ aws --profile <aws-profile> --region ap-southeast-2 lambda put-function-concurre
 
 On the deployed account, whose quota is below 100, Lambda may refuse a reservation of 0; this has not been tried.
 
-**Do not delete the stack to switch off.** Deleting it deletes the function URL, and a new stack gets a new address, which the app would then have to be given. Delete it only to remove everything for good, logs and table included:
+**Do not delete the stack to switch off.** Deleting it deletes the function URL and the distribution, and a new stack gets two new addresses, which the app would then have to be given. Delete it only to remove everything for good, logs and feed table included. The history table and the bucket are kept:
 
 ```bash
 aws --profile <aws-profile> --region ap-southeast-2 cloudformation delete-stack --stack-name torrens-realtime
@@ -727,24 +932,24 @@ aws --profile <aws-profile> --region ap-southeast-2 cloudformation delete-stack 
 
 ## Cost
 
-US$0 a month at one to ten phones. Prices and sources are in the design document.
+US$0 a month at one to ten phones for the live data, and a few US cents a month for the timetable's bucket (an estimate; see [The timetable's build and hosting](#the-timetables-build-and-hosting)). Prices and sources are in the design document.
 
 ### Allowances used
 
-A 31-day month, ten phones, each open 30 minutes a day and asking every 30 s. Everything marked "estimate" has not been measured on Lambda. The poller's time is from its own log; what Lambda bills is a little more.
+A 31-day month, ten phones, each open 30 minutes a day and asking every 30 s. Everything marked "estimate" has not been measured on Lambda. The poller's time is from its own log; what Lambda bills is a little more. The builder has not run on AWS at all.
 
-| Allowance, always free | A month allows | Poller | Ten phones | Used |
-|---|---|---|---|---|
-| Lambda requests | 1,000,000 | 44,640 | 18,600 | 6% |
-| Lambda compute, GB-seconds | 400,000 | 15,000 (0.6 to 0.7 s a run at 512 MB with the recorder, as logged) | 465 (estimate: 50 ms a request) | 4% |
-| Scheduler invocations | 14,000,000 | 44,640 | | 0.3% |
-| DynamoDB write units a second, both tables | 25 | 2.0 while recording; 2.9 with a map open too | | 12% |
-| DynamoDB read units a second, both tables | 25 | | Under 0.1 | Under 1% |
-| DynamoDB storage, both tables | 25 GB | 1.1 GB after a year of history | | 4% |
-| Data out | 100 GB | | 11 MB | 0% |
-| Logs | 5 GB | 7 MB | 3 MB | 0.2% |
+| Allowance, always free | A month allows | Poller | Builder | Ten phones | Used |
+|---|---|---|---|---|---|
+| Lambda requests | 1,000,000 | 44,640 | 8,640 | 18,600 | 7% |
+| Lambda compute, GB-seconds | 400,000 | 15,000 (0.6 to 0.7 s a run at 512 MB with the recorder, as logged) | 17,000 (estimate: 1 s a run at 2,048 MB) | 465 (estimate: 50 ms a request) | 8% |
+| Scheduler invocations | 14,000,000 | 44,640 | 8,640 | | 0.4% |
+| DynamoDB write units a second, both tables | 25 | 2.0 while recording; 2.9 with a map open too | Next to none: the two leases, and only when there is something to build | | 12% |
+| DynamoDB read units a second, both tables | 25 | | | Under 0.1 | Under 1% |
+| DynamoDB storage, both tables | 25 GB | 1.1 GB after a year of history | | | 4% |
+| Data out | 100 GB | | | 11 MB | 0% |
+| Logs | 5 GB | 7 MB | Under 1 MB (estimate: one short line a run) | 3 MB | 0.2% |
 
-The poller is now the larger part, and it costs the same whether one person uses the app or ten thousand.
+The poller and the builder are the larger part, and they cost the same whether one person uses the app or ten thousand. The timetable's bucket and distribution are not in this table: they have their own section below.
 
 ### 1,000 and 10,000 people a day
 
@@ -754,16 +959,34 @@ The poller is now the larger part, and it costs the same whether one person uses
 |---|---|---|
 | Requests a month | 816,000 | 8,160,000 |
 | Lambda requests beyond the free million, at US$0.20 a million | US$0 | US$1.43 |
-| Lambda compute, at 50 ms a request plus the poller | 35,000 GB-seconds: free | 219,000 GB-seconds: free |
+| Lambda compute, at 50 ms a request plus the poller and the builder | 53,000 GB-seconds: free | 236,000 GB-seconds: free |
 | DynamoDB, 10 read and 10 write units | Free | Free |
 | Data out: about 1 KB a live answer, 1.4 KB a history summary | 0.9 GB: free | 8.5 GB: free |
 | Logs at 170 bytes a request | 0.1 GB: free | 1.3 GB: free |
+| Timetable downloads through CloudFront, if each person downloads every bundle: 2.3 MB, about two a week | 20 GB: inside CloudFront's 1 TB | 200 GB: inside CloudFront's 1 TB |
 | **A month** | **US$0** | **about US$1.45** |
 
 - The table does not grow with people: writes are the poller's, and reads are capped by the ten copies the account allows.
 - Ten requests a second at the busiest hour, at 50 ms each, keep less than one copy busy on average. The quota of ten copies allows about a hundred requests a second before Lambda answers `429`.
 - Logs pass the free 5 GB at about 40,000 people a day, and then cost US$0.67 a GB.
+- CloudFront's 1 TB allowance has not been checked against this account. Without it the downloads would cost US$0.114 a GB: US$2.28 a month at 1,000 people and US$22.80 at 10,000.
 - At this size the missing flood guard matters more than any figure above: see [What a sustained flood costs](#what-a-sustained-flood-costs).
+
+### The timetable's build and hosting
+
+**Estimates. None of this has run on AWS.**
+
+| Part | A month | Cost |
+|---|---|---|
+| Builder, routine runs | 8,640 runs. At 1 s and 2,048 MB that is about 17,000 GB-seconds of the free 400,000. The one routine run seen on AWS took 60 ms on a warm copy; a cold one is not measured. | US$0 |
+| Builder, real builds | About nine, at two a week. A build took about 7 s and about 900 MB of memory on a Mac (Python 3.14, feed versions 1733 and 1735), with about 190 MB of temporary files. On AWS the one build seen took 24 s, the download and the uploads included: about 50 GB-seconds. Its memory there is not measured. | US$0 |
+| CloudFront | Free up to 1 TB of data out and 10 million requests a month, by AWS's pay-as-you-go pricing page as read on 24 December 2026. Beyond that, data out to Australia is US$0.114 a GB. The allowance has not been checked against this account. | US$0 inside the allowance |
+| S3 storage | A bundle is about 2.3 MB, and two a week add about 240 MB a year. At US$0.025 a GB-month that is US$0.006 a month after the first year, and as much again for each year after. | Under US$0.01 |
+| S3 requests | Two PUTs a build. One GET of the manifest by every run of the builder, 8,640 a month, and more by the distribution when its copy is a minute old: at US$0.00044 per 1,000, 100,000 GETs are US$0.04. | A few cents |
+
+- S3 has no always-free allowance on this account (design document). Its cents come out of the account's credits, or are billed.
+- Ten phones that download every bundle take about 200 MB a month from CloudFront.
+- The download address has no rate limit: see [What could make it cost more](#what-could-make-it-cost-more).
 
 ### What the publisher sees
 
@@ -774,6 +997,8 @@ The poller is now the larger part, and it costs the same whether one person uses
 | `vehicle_positions` | At most one every 15 s, and only while someone has a map open | At most one every 15 s for each running copy |
 
 In mode `poller` the load on the publisher does not depend on how many people use the app.
+
+The builder adds, in every mode, one request for `version.txt` every five minutes: 8,640 a month. It downloads the static feed (about 23 MB) only for a build: about two a week, and from the schedule never more than one every half hour.
 
 ### A map left open
 
@@ -803,6 +1028,9 @@ Assuming the app asks for vehicles every 15 s while the map is open, and every r
 | More memory than 512 MB | Uses the free GB-seconds faster | Leave it |
 | Logs | US$0.67 per GB beyond 5 GB a month; a line is about 170 bytes | 14-day retention; one line per request |
 | Data out | US$0.114 per GB beyond 100 GB a month | The limits of 20 trips and 50 ids; compression for clients that ask |
+| Someone floods the timetable's download address | US$0.114 per GB beyond CloudFront's allowance. A bundle is 2.3 MB, so ten downloads a second are 2 TB a day: about US$227 a day (an estimate) | **None.** The download address has no rate limit, and no guard like the reader's applies to it |
+| A feed that keeps being refused, a build that keeps failing, or a version file that stays ahead of the feed | One build every half hour from the schedule: 48 a day, each with 23 MB from the publisher. At the Mac's 7 s and 2,048 MB that is about 670 GB-seconds a day (an estimate). If every one of them ran into the 240 s timeout instead, it would be 23,040 GB-seconds a day, about 690,000 a month: more than the free 400,000 by itself | The half-hour wait of `build.retry` |
+| The builder runs longer than a second each time | At 2,048 MB each second of every run is 17,000 GB-seconds a month. The one seen on AWS took 60 ms on a warm copy; a cold one is not measured | The free 400,000 GB-seconds; the 240 s timeout |
 
 ### What a sustained flood costs
 
@@ -865,7 +1093,7 @@ Right after the deploy of commit `e7a2947`, which still served the day-by-day an
 **The deploy**
 
 - The stack updated in place, the address is unchanged, and the 16 checks of the repository's backend check script still pass.
-- A timetable release existed (`feed-1734`, bundle schema 1, published by the repository's workflow an hour earlier), and the poller found it.
+- A timetable was published (`feed-1734`, bundle schema 1), and the poller found it. At the time it was a GitHub Release, published an hour earlier by the workflow this repository then had.
 
 **The poller's log**
 
@@ -875,7 +1103,7 @@ Right after the deploy of commit `e7a2947`, which still served the day-by-day an
 | The second | 635 ms | 409 | 9 | 295 |
 | The third | 685 ms | 419 | 13 | 399 |
 
-- The first line read `"history":"recording"`: the runtime has `sqlite3` and `lzma`, the poller can reach the release, and the bundle verified.
+- The first line read `"history":"recording"`: the runtime has `sqlite3` and `lzma`, the poller can reach the published bundle, and the bundle verified.
 - That cold run took about 2.7 s longer than the 1,775 ms cold run measured before the recorder existed. The bundle's download, check and unpacking are in that difference.
 - An ordinary run took about 0.1 s longer than before the recorder: 635 and 685 ms against 485 and 577 ms, two runs each.
 
@@ -949,6 +1177,26 @@ Right after the deploy of commit `838b80c`, before the poller existed.
 - Every alert's `cause` and `effect` were `null`.
 - The `as_of` of `/v1/alerts` was 10.3 hours ahead of the clock.
 
+### The builder, the bucket and the distribution
+
+From the first deploy with them, on 24 December 2026, an update of the stack that was already running.
+
+| What | Seen |
+|---|---|
+| The stack update | CloudFormation made the nine new resources, the distribution among them, in one run of `deploy.sh` with no change to the template |
+| The first build, started by `deploy.sh` with `{"force": true}` | `published`, feed 1735, in 24.2 s by the builder's own log, download of the feed and both uploads included |
+| A scheduled run that started while that build was running | `busy` in 0.4 s |
+| The scheduled run five minutes later | `nothing new` in 60 ms, on a warm copy of the function |
+| The published bundle | 2,304,364 bytes; 11,718,656 unpacked |
+| The manifest through the distribution | `200`, `Content-Type: application/json`, `Cache-Control: public, max-age=60` |
+| The bundle through the distribution | `200`, `Content-Type: application/x-xz`, `Cache-Control: public, max-age=31536000, immutable`; its size and both checksums matched the manifest |
+| The bucket, asked directly | `403` |
+| The distribution over plain HTTP, for a key that is not there, and for a `PUT` | `403` each |
+| The poller's first poll after the deploy | `history: recording`, against the timetable read through the distribution |
+| The app with nothing installed | Downloaded and installed feed 1735 from the distribution |
+
+The bundle is not byte for byte the one GitHub's runner built for the same feed (2,297,932 bytes): the two were built with different versions of SQLite.
+
 ## Not yet seen on AWS
 
 - A `429`, from the flood guard or from switching the function off.
@@ -963,6 +1211,16 @@ Right after the deploy of commit `838b80c`, before the poller existed.
 - How the feeds look at other times of day. The field notes in the contract come from samples taken within two hours on one day.
 
 The unit tests cover the first five with a fake network, clock and table.
+
+**Of the builder, the bucket and the distribution, not yet seen on AWS** (what was seen is under "Measured on AWS"):
+
+- What Lambda bills for a run of the builder, and how much of its 2,048 MB a build uses. A build used about 900 MB on a Mac.
+- Two builds by hand at once.
+- The schedule waiting half an hour after a build attempt, and so `waiting`.
+- A refused feed, and a run by hand with `max_trip_drop` or `force`.
+- A failed call of the builder, to see that neither the schedule nor Lambda runs it again.
+- A new static version from end to end: how long the app is without live data, and how much history it costs.
+- CloudFront's free allowance on this account.
 
 **Of the delay history, not yet seen on AWS:**
 

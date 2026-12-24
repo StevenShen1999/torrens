@@ -10,21 +10,28 @@ is not affiliated with Adelaide Metro.
 
 ## How it fits together
 
-1. **Pipeline** (`pipeline/`, Python, standard library only) downloads the
-   official GTFS feed, compiles it into a compact SQLite *bundle*, and publishes
-   the bundle with a `manifest.json`.
-2. **App** (`App/`, `Packages/`) downloads the bundle, stores it on the device,
-   and answers every query from it offline.
+`publisher's GTFS feed -> builder (runs the pipeline) -> S3 bucket -> CloudFront -> app`
 
-The bundle format is the contract between the two: `schema/bundle.sql`.
+1. **Pipeline** (`pipeline/`, Python, standard library only) downloads the
+   official GTFS feed, compiles it into a compact SQLite *bundle*, and writes
+   the bundle with a `manifest.json` that describes it.
+2. **Builder** (`backend/`, an AWS Lambda function) looks every five minutes
+   for a new feed version. When there is one it runs the pipeline and puts the
+   two files in a private S3 bucket. It runs whether live data is on or off. A CloudFront distribution serves them.
+3. **App** (`App/`, `Packages/`) downloads the bundle from that distribution,
+   stores it on the device, and answers every query from it offline.
+
+The bundle format is the contract between pipeline and app: `schema/bundle.sql`.
+How the builder publishes is in [`backend/README.md`](backend/README.md).
 
 ## Layout
 
 | Path | What it is |
 |---|---|
 | `schema/bundle.sql` | Bundle tables and what every column means |
-| `pipeline/torrens_pipeline/` | Feed download, compile, validate, publish |
+| `pipeline/torrens_pipeline/` | Feed download, compile, validate, write the bundle and its manifest |
 | `pipeline/fixtures/gtfs-mini/` | A tiny hand-made GTFS feed for tests |
+| `backend/` | The AWS backend: live data, and the builder that publishes the timetable |
 | `Packages/TorrensKit/` | Swift code with no UI: builds on macOS and iOS |
 | `…/Sources/TorrensCore/` | Models, protocols, Adelaide calendar, saved trips |
 | `…/Sources/TorrensTimetable/` | `SQLiteTimetable`: queries over a bundle |
@@ -75,19 +82,28 @@ xcodebuild test -project Torrens.xcodeproj -scheme Torrens -destination 'platfor
 
 ## Local settings
 
-The address of the live-data backend is not in this repository. To build an app
-that shows live times, vehicles and alerts, create `Local.xcconfig` in the
-repository root (it is git-ignored) and run `xcodegen generate` again:
+Two addresses are not in this repository: where the timetable is downloaded
+from, and the live-data backend. Create `Local.xcconfig` in the repository root
+(it is git-ignored) and run `xcodegen generate` again:
 
 ```
-// "//" starts a comment in an xcconfig file, so the address is written like this.
+// "//" starts a comment in an xcconfig file, so an address is written like this.
+TORRENS_MANIFEST_URL = https:/$()/your-distribution.cloudfront.net/manifest.json
 TORRENS_LIVE_URL = https:/$()/your-function-url.lambda-url.ap-southeast-2.on.aws
 ```
 
-Without the file the app builds and runs as a timetable-only app.
+| Setting | Value | Without it |
+|---|---|---|
+| `TORRENS_MANIFEST_URL` | The address of the published `manifest.json`. `backend/deploy.sh` prints it on its last line, after `timetable:`; it is also the stack output `ManifestUrl` (see `backend/README.md`). | The app builds, but cannot download a timetable. A first run stops at the download with an error. An installed timetable is never replaced. |
+| `TORRENS_LIVE_URL` | The function URL of the live-data backend, without a path | The app is timetable only. |
+
+Copies of the app built before 24 December 2026 read the timetable from this
+repository's GitHub Releases. Making the repository private stops those copies
+from updating: they keep the timetable they have, and lose live times at the
+next feed version. Build the app again with `TORRENS_MANIFEST_URL` set.
 
 To check that the backend is answering, run `tools/check-backend.sh`. It reads
-the address from `Local.xcconfig`, or takes it as an argument.
+the live-data address from `Local.xcconfig`, or takes it as an argument.
 
 ## Launch environment variables
 

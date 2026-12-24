@@ -313,6 +313,13 @@ class ValidationRefusalTests(CliTestCase):
             self.assert_refused("before today in Adelaide (2027-05-01)", "--gtfs-dir", FIXTURE)
         today.assert_called_once_with(NOW)
 
+    def test_a_build_that_is_given_the_date_never_looks_up_the_time_zone(self):
+        # The builder on AWS passes today itself: its machine may have no time-zone database.
+        with mock.patch("torrens_pipeline.validate.ZoneInfo", side_effect=AssertionError("looked up a time zone")):
+            code, _, stderr = self.run_cli("build", "--gtfs-dir", FIXTURE, "--out", self.out)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assert_built()
+
     def test_refuses_a_large_trip_drop(self):
         previous = self.previous_manifest(trips=22)  # 15 trips now: a 31.8% drop
         self.assert_refused(

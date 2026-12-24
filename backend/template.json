@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Torrens real-time backend: a reader behind a public function URL, a poller on a one-minute schedule, the feed table between them and the history table the poller fills. The stack creates each function with placeholder code; deploy.sh then uploads the real code.",
+  "Description": "Torrens backend. Real time: a reader behind a public function URL, a poller on a one-minute schedule, the feed table between them and the history table the poller fills. Timetable: a builder on a five-minute schedule publishes the bundle into a private bucket, which a CloudFront distribution serves. The stack creates each function with placeholder code; deploy.sh then uploads the real code.",
   "Parameters": {
     "FunctionName": {
       "Type": "String",
@@ -33,7 +33,7 @@
         "on-demand",
         "off"
       ],
-      "Description": "Where the reader gets its feeds. poller: from the table, which the poller fills every minute. on-demand: from the publisher, fetched when a request needs them; the schedule is disabled. off: every request is answered 503 and the schedule is disabled."
+      "Description": "Where the reader gets its feeds. poller: from the table, which the poller fills every minute. on-demand: from the publisher, fetched when a request needs them; the poller's schedule is disabled. off: every request is answered 503 and the poller's schedule is disabled. The builder's schedule runs in every mode."
     },
     "TableReadUnits": {
       "Type": "Number",
@@ -421,21 +421,6 @@
                 }
               ]
             }
-          },
-          {
-            "PolicyName": "read-workflow-token",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Effect": "Allow",
-                  "Action": "ssm:GetParameter",
-                  "Resource": {
-                    "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${FunctionName}/github-workflow-token"
-                  }
-                }
-              ]
-            }
           }
         ]
       }
@@ -446,7 +431,7 @@
         "FunctionName": {
           "Fn::Sub": "${FunctionName}-poller"
         },
-        "Description": "Stores the latest copy of the publisher's real-time feeds once a minute, records how late trips ran, and starts the timetable workflow when the static feed changes.",
+        "Description": "Stores the latest copy of the publisher's real-time feeds once a minute, and records how late trips ran.",
         "Runtime": "python3.14",
         "Architectures": [
           "arm64"
@@ -478,8 +463,8 @@
             "TORRENS_HISTORY_TABLE": {
               "Ref": "HistoryTable"
             },
-            "TORRENS_WORKFLOW_TOKEN_PARAMETER": {
-              "Fn::Sub": "/${FunctionName}/github-workflow-token"
+            "TORRENS_MANIFEST_URL": {
+              "Fn::Sub": "https://${Distribution.DomainName}/manifest.json"
             }
           }
         },
@@ -522,6 +507,24 @@
                   "Resource": {
                     "Fn::GetAtt": [
                       "PollerFunction",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "start-the-builder",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:InvokeFunction",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "BuilderFunction",
                       "Arn"
                     ]
                   }
@@ -613,6 +616,301 @@
           "Enabled": true
         }
       }
+    },
+    "Bucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "RetainExceptOnCreate",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        }
+      }
+    },
+    "OriginAccessControl": {
+      "Type": "AWS::CloudFront::OriginAccessControl",
+      "Properties": {
+        "OriginAccessControlConfig": {
+          "Name": {
+            "Fn::Sub": "${FunctionName}-bucket"
+          },
+          "Description": "Signs the distribution's requests to the timetable bucket.",
+          "OriginAccessControlOriginType": "s3",
+          "SigningBehavior": "always",
+          "SigningProtocol": "sigv4"
+        }
+      }
+    },
+    "Distribution": {
+      "Type": "AWS::CloudFront::Distribution",
+      "Properties": {
+        "DistributionConfig": {
+          "Comment": {
+            "Fn::Sub": "${FunctionName}: the timetable"
+          },
+          "Enabled": true,
+          "HttpVersion": "http2and3",
+          "IPV6Enabled": true,
+          "PriceClass": "PriceClass_All",
+          "Origins": [
+            {
+              "Id": "bucket",
+              "DomainName": {
+                "Fn::GetAtt": [
+                  "Bucket",
+                  "RegionalDomainName"
+                ]
+              },
+              "OriginAccessControlId": {
+                "Fn::GetAtt": [
+                  "OriginAccessControl",
+                  "Id"
+                ]
+              },
+              "S3OriginConfig": {
+                "OriginAccessIdentity": ""
+              }
+            }
+          ],
+          "DefaultCacheBehavior": {
+            "TargetOriginId": "bucket",
+            "ViewerProtocolPolicy": "https-only",
+            "AllowedMethods": [
+              "GET",
+              "HEAD"
+            ],
+            "CachePolicyId": "b2884449-e4de-46a7-ac36-70bc7f1ddd6d",
+            "Compress": false
+          }
+        }
+      }
+    },
+    "BucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "Bucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "cloudfront.amazonaws.com"
+              },
+              "Action": "s3:GetObject",
+              "Resource": {
+                "Fn::Sub": "${Bucket.Arn}/*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "AWS:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "BuilderLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/lambda/${FunctionName}-builder"
+        },
+        "RetentionInDays": 14
+      }
+    },
+    "BuilderRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "write-own-log",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "BuilderLogGroup",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "publish-the-timetable",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${Bucket.Arn}/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Bucket",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "hold-the-build-lease",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "dynamodb:PutItem",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Table",
+                      "Arn"
+                    ]
+                  },
+                  "Condition": {
+                    "ForAllValues:StringEquals": {
+                      "dynamodb:LeadingKeys": [
+                        "build.lease",
+                        "build.retry"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "BuilderFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": {
+          "Fn::Sub": "${FunctionName}-builder"
+        },
+        "Description": "Builds the timetable bundle and publishes it when the publisher has a new static feed.",
+        "Runtime": "python3.14",
+        "Architectures": [
+          "arm64"
+        ],
+        "Handler": "index.build",
+        "MemorySize": 2048,
+        "Timeout": 240,
+        "Role": {
+          "Fn::GetAtt": [
+            "BuilderRole",
+            "Arn"
+          ]
+        },
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "BuilderLogGroup"
+          },
+          "LogFormat": "JSON",
+          "ApplicationLogLevel": "INFO",
+          "SystemLogLevel": {
+            "Ref": "SystemLogLevel"
+          }
+        },
+        "Environment": {
+          "Variables": {
+            "TORRENS_BUCKET": {
+              "Ref": "Bucket"
+            },
+            "TORRENS_TABLE": {
+              "Ref": "Table"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "def build(event, context):\n    # Placeholder from template.json. deploy.sh replaces it with the real code.\n    return {\"skipped\": \"the function code has not been uploaded yet\"}\n"
+        }
+      }
+    },
+    "BuilderRetries": {
+      "Type": "AWS::Lambda::EventInvokeConfig",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "BuilderFunction"
+        },
+        "Qualifier": "$LATEST",
+        "MaximumRetryAttempts": 0,
+        "MaximumEventAgeInSeconds": 60
+      }
+    },
+    "BuilderSchedule": {
+      "Type": "AWS::Scheduler::Schedule",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${FunctionName}-build"
+        },
+        "Description": "Runs the builder every five minutes, whatever the mode: the app needs its timetable even when real time is off.",
+        "ScheduleExpression": "rate(5 minutes)",
+        "FlexibleTimeWindow": {
+          "Mode": "OFF"
+        },
+        "State": "ENABLED",
+        "Target": {
+          "Arn": {
+            "Fn::GetAtt": [
+              "BuilderFunction",
+              "Arn"
+            ]
+          },
+          "RoleArn": {
+            "Fn::GetAtt": [
+              "SchedulerRole",
+              "Arn"
+            ]
+          },
+          "Input": "{}",
+          "RetryPolicy": {
+            "MaximumRetryAttempts": 0,
+            "MaximumEventAgeInSeconds": 60
+          }
+        }
+      }
     }
   },
   "Outputs": {
@@ -647,6 +945,24 @@
       "Description": "The table that holds how late each trip ran, for a year.",
       "Value": {
         "Ref": "HistoryTable"
+      }
+    },
+    "BuilderFunctionName": {
+      "Description": "The builder's Lambda function.",
+      "Value": {
+        "Ref": "BuilderFunction"
+      }
+    },
+    "BucketName": {
+      "Description": "The private bucket that holds the timetable. It is kept when the stack is deleted.",
+      "Value": {
+        "Ref": "Bucket"
+      }
+    },
+    "ManifestUrl": {
+      "Description": "Where the app and the poller read the newest timetable's manifest.",
+      "Value": {
+        "Fn::Sub": "https://${Distribution.DomainName}/manifest.json"
       }
     }
   }

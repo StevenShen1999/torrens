@@ -130,7 +130,7 @@ public actor BundleUpdater: BundleUpdating {
     /// The download address: absolute, or relative to the manifest's own URL.
     ///
     /// The manifest URL as configured is the base, not wherever a redirect
-    /// led, so a bare file name stays next to `releases/latest/download/`.
+    /// led, so a relative address stays beside the manifest.
     private func bundleURL(for manifest: BundleManifest) throws -> URL {
         guard let url = URL(string: manifest.bundle.url, relativeTo: manifestURL)?.absoluteURL, let scheme = url.scheme?.lowercased() else {
             throw TorrensError.badManifest("The bundle address is not a URL.")

@@ -6,6 +6,8 @@
 
 **Added since.** The poller also records how late each trip ran at each stop, in a second table kept for a year. Recording was deployed on 23 December 2026 and works. The reader serves it as a summary at `/v1/history` and day by day at `/v1/history/detail`; those two routes are built and not yet deployed. See [Delay history](#delay-history).
 
+**Added on 24 December 2026.** The backend also builds and hosts the app's timetable bundle, which a GitHub workflow and GitHub Releases did before: the repository is going private. A third function, the builder, looks every five minutes for a new static feed, in every mode, and publishes the bundle to a private S3 bucket behind a CloudFront distribution. It is written and not yet deployed. See `backend/README.md`, "How a new timetable gets published".
+
 **What is still open.** Design (b) was deployed on 23 December 2026 and works. The account's concurrency quota is 10, so Lambda refuses any flood guard until the quota is raised [41]; until then a flood could cost about US$77 a day.
 
 **Status.** The research below was written before anything was built, and every source was read on 23 December 2026. Numbers in square brackets refer to [Sources](#sources). `[unverified]` marks what I could not confirm; the full list is at the end. The built design, its table layout, its measured numbers and how to deploy it are in [`backend/README.md`](../backend/README.md).
@@ -48,7 +50,7 @@ The HTTP contract is the one design (d) served: `/v1/predictions`, `/v1/vehicles
 | Part | Job |
 |---|---|
 | Recorder | "Decide which predictions were arrivals." A stop that left the list counts if its last prediction was at most 120 s after the poll that listed it. |
-| Timetable | "Say when each trip is due at each stop." This project's own published bundle, downloaded and checked against its manifest. |
+| Timetable | "Say when each trip is due at each stop." This project's own published bundle, which the builder puts in an S3 bucket behind CloudFront. The poller downloads it and checks it against its manifest. |
 | History table | "Keep one item per trip per service day for a year." Key: trip id, then service day. |
 | `/v1/history` | "Say how late up to 16 trips usually run at each stop." For each stop: days observed, mean, median, days 180 s or more late. |
 | `/v1/history/detail` | "Give one trip's last 1 to 28 days, day by day." One query. |
@@ -64,7 +66,7 @@ The HTTP contract is the one design (d) served: `/v1/predictions`, `/v1/vehicles
 
 **Tradeoffs.**
 
-- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs history until the next bundle is released: a few minutes when the poller starts the timetable workflow, an hour or two on the workflow's own hourly schedule.
+- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs history until the builder has published the next bundle and the poller has found it: about eleven minutes at most, plus the build itself, by the timings in `backend/README.md`, and up to about half an hour more when the builder's schedule has just tried a build. Not yet seen on AWS.
 - Stops that passed before the poller first saw a trip are not recorded.
 - The history was first served day by day for up to 20 trips, and one answer could reach 3.6 MB. It is now a summary of at most 16 trips (70 KB at most) and a one-trip detail (75 KB at most). These are still the largest answers the backend gives, so the worst day of a flood at a guard of 1 is about US$8, against US$6 for the live routes alone. The details and the other numbers are in `backend/README.md`.
 
@@ -243,7 +245,7 @@ Guards, strongest first:
 4. Hand-written decoder, or the `protobuf` package? I recommend hand-written.
 5. Should the first release include `service_alerts` and `vehicle_positions`? I recommend alerts now and positions later.
 6. Tell the publisher about the backend? Its terms are silent on re-serving, so a short note is a courtesy.
-7. After a new static release the app's bundle is behind until the hourly timetable workflow has published the new one, and the backend answers `409` until the app has it. The app fetches it by itself on a `409`. Is that gap acceptable?
+7. After a new static release the app's bundle is behind until the builder has published the new one, and the backend answers `409` until the app has it. The app fetches it by itself on a `409`. Is that gap acceptable? Under the hourly GitHub workflow it was up to an hour or two. The builder runs every five minutes, so it is now about six minutes at most, plus the build itself, and up to about half an hour more when the schedule has just tried a build (not yet seen on AWS).
 
 ## Not verified
 

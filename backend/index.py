@@ -14,10 +14,12 @@ The reader gets its feeds in the way TORRENS_MODE says:
     off        not at all: every request is answered 503
 
 With TORRENS_HISTORY_TABLE set, the poller records how late trips run and the
-reader serves it. Without it neither happens.
+reader serves it. Without it neither happens. Recording measures against the
+published timetable, which the poller reads from TORRENS_MANIFEST_URL.
 
-With TORRENS_WORKFLOW_TOKEN_PARAMETER set, the poller starts the timetable
-workflow on GitHub when upstream has a new static feed (publisher.py).
+    index.build    the builder. Runs every five minutes from its own schedule:
+                   when the publisher has a new static feed, it builds the
+                   timetable bundle and puts it in TORRENS_BUCKET (builder.py).
 """
 
 import base64
@@ -33,7 +35,7 @@ from torrens_realtime.api import Api, Response
 from torrens_realtime.feeds import OnDemandFeeds
 from torrens_realtime.history import DynamoHistory, HistoryReader
 from torrens_realtime.poller import History, Poller
-from torrens_realtime.publisher import Publisher, parameter_reader
+from torrens_realtime.hosting import ENV_MANIFEST_URL
 from torrens_realtime.recorder import Recorder
 from torrens_realtime.store import DynamoStore
 from torrens_realtime.stored import POLL_SECONDS, StoredFeeds
@@ -129,23 +131,17 @@ def make_api(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, 
     raise ValueError(f"TORRENS_MODE must be one of {', '.join(MODES)}")
 
 
-def make_poller(
-    environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, history_for=DynamoHistory, fetch_bundle=None, token_for=parameter_reader, post=None
-):
-    """The poller, with the recorder if the environment names a history table,
-    and with the publisher if it names the parameter that holds the token."""
+def make_poller(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, history_for=DynamoHistory, fetch_bundle=None):
+    """The poller, with the recorder if the environment names a history table.
+    The recorder measures against the timetable published at TORRENS_MANIFEST_URL;
+    without that address it records nothing and says so."""
     store = store_for(environ["TORRENS_TABLE"])
     table = environ.get("TORRENS_HISTORY_TABLE")
-    parameter = environ.get("TORRENS_WORKFLOW_TOKEN_PARAMETER")
-    history = publisher = None
-    if table or parameter:
-        # One source for both: the bundle is downloaded once.
-        timetables = TimetableSource(fetch, clock, fetch_bundle or bundle_fetcher(fetch))
-        if table:
-            history = History(timetables, Recorder(history_for(table)), store, clock)
-        if parameter:
-            publisher = Publisher(timetables, store, clock, token_for(parameter), post)
-    return Poller(fetch, clock, store, history, publisher)
+    history = None
+    if table:
+        timetables = TimetableSource(environ.get(ENV_MANIFEST_URL) or None, fetch, clock, fetch_bundle or bundle_fetcher(fetch))
+        history = History(timetables, Recorder(history_for(table)), store, clock)
+    return Poller(fetch, clock, store, history)
 
 
 _SCHEDULED = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):\d\d(?:\.\d+)?Z")
@@ -177,7 +173,7 @@ def make_poll(poller: Poller, log: Callable[[str], None] = print, timer: Callabl
             report = {"error": type(error).__name__}
         failed = any(
             (name in FEEDS and result not in ("stored", "skipped", "older copy"))
-            or (name in ("history", "publish", "error") and (name == "error" or str(result).startswith("failed")))
+            or (name in ("history", "error") and (name == "error" or str(result).startswith("failed")))
             for name, result in report.items()
         )
         line = {"level": "ERROR" if failed else "INFO", "poll": minute, "ms": round((timer() - started) * 1000), **report}
@@ -199,3 +195,17 @@ def poll(event, context):
 
 
 _poll = None
+
+
+def build(event, context):
+    # Built on the first run. The builder brings the pipeline with it, which
+    # neither the reader nor the poller should pay for.
+    global _build
+    if _build is None:
+        from torrens_realtime.builder import make_build
+
+        _build = make_build(os.environ)
+    return _build(event, context)
+
+
+_build = None

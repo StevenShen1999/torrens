@@ -15,7 +15,6 @@ from zoneinfo import ZoneInfo
 from .compile import CompileStats
 from .shapes import decode_points, decode_stops
 
-ADELAIDE = ZoneInfo("Australia/Adelaide")
 DEFAULT_MAX_TRIP_DROP = 0.30
 DAYS_AHEAD = 7  # a bundle with nothing running this soon is not worth installing
 MIN_LINE_PERCENT = 90  # fewer trips with a route line than this means shapes.txt is missing or broken
@@ -30,8 +29,12 @@ class ValidationError(Exception):
 
 
 def adelaide_today(now: datetime | None = None) -> date:
-    """Today's date in Adelaide. `now` must be timezone-aware."""
-    return (now or datetime.now(timezone.utc)).astimezone(ADELAIDE).date()
+    """Today's date in Adelaide. `now` must be timezone-aware.
+
+    The zone is looked up here and not when the module is imported, so only a
+    caller of this function needs a time-zone database on the machine. A
+    caller that knows the date passes it to main() or validate() instead."""
+    return (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("Australia/Adelaide")).date()
 
 
 def iso_date(yyyymmdd: int) -> str:

@@ -18,7 +18,6 @@ from typing import Callable, NamedTuple
 
 from .upstream import Clock, Fetch
 
-MANIFEST_URL = "https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json"
 SCHEMA_VERSIONS = (1, 2)  # the tables read here are the same in both
 MANIFEST_TTL_SECONDS = 300
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024  # compressed
@@ -87,12 +86,15 @@ class TimetableSource:
 
     def __init__(
         self,
+        manifest_url: str | None,
         fetch: Fetch,
         clock: Clock,
         fetch_bundle: Fetch | None = None,
         directory: str = "/tmp",
-        manifest_url: str = MANIFEST_URL,
     ):
+        """`manifest_url` is where the published manifest is read from, over
+        HTTPS (hosting.py says what is published where). Without one there is
+        never a timetable."""
         self._fetch = fetch
         self._fetch_bundle = fetch_bundle or fetch
         self._clock = clock
@@ -102,7 +104,7 @@ class TimetableSource:
         self._loaded_sha: str | None = None
         self._refused_sha: str | None = None  # a bundle that did not verify: not downloaded again
         self._next_check = 0.0
-        self._reason = "no timetable yet"
+        self._reason = "no timetable yet" if manifest_url else "no manifest address"
 
     def current(self) -> tuple[Timetable | None, str]:
         """The timetable to use now, or None and why not.
@@ -111,7 +113,7 @@ class TimetableSource:
         cannot be fetched leaves the timetable already loaded in use.
         """
         now = self._clock()
-        if now >= self._next_check:
+        if self._manifest_url and now >= self._next_check:
             self._next_check = now + MANIFEST_TTL_SECONDS
             try:
                 self._refresh()

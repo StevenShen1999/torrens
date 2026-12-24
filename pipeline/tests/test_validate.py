@@ -1,5 +1,7 @@
 import dataclasses
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -9,7 +11,8 @@ from pathlib import Path
 from torrens_pipeline.compile import CompileStats, compile_bundle
 from torrens_pipeline.validate import ValidationError, adelaide_today, find_bundle_problems, find_problems, iso_date, validate
 
-FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "gtfs-mini"
+PIPELINE = Path(__file__).resolve().parents[1]
+FIXTURE = PIPELINE / "fixtures" / "gtfs-mini"
 
 STATS = CompileStats(
     schema_version=2,
@@ -215,6 +218,21 @@ class DateTests(unittest.TestCase):
         self.assertEqual(adelaide_today(datetime(2027, 6, 30, 14, 29, tzinfo=timezone.utc)), date(2027, 6, 30))
         self.assertEqual(adelaide_today(datetime(2027, 6, 30, 14, 30, tzinfo=timezone.utc)), date(2027, 7, 1))
         self.assertLessEqual(abs(adelaide_today() - datetime.now(timezone.utc).date()), timedelta(days=1))
+
+    def test_importing_the_pipeline_needs_no_time_zone_database(self):
+        # A machine without one fails when a zone is looked up. The pipeline
+        # must import all the same: its caller may pass the date itself.
+        code = (
+            "import zoneinfo\n"
+            "def no_database(key): raise zoneinfo.ZoneInfoNotFoundError(key)\n"
+            "zoneinfo.ZoneInfo = no_database\n"
+            "import torrens_pipeline.__main__, torrens_pipeline.validate as validate\n"
+            "try: validate.adelaide_today()\n"
+            "except zoneinfo.ZoneInfoNotFoundError: print('imported; only adelaide_today needs the database')\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=PIPELINE, timeout=60)
+
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "imported; only adelaide_today needs the database"), result.stderr)
 
     def test_iso_date(self):
         self.assertEqual(iso_date(20270104), "2027-01-04")
