@@ -10,6 +10,7 @@ struct TripsListView: View {
     /// What the name being typed is for.
     @State private var naming: Naming?
     @State private var nameText = ""
+    @State private var isMakingCollection = false
     private let session: TimetableSession
     private let store: SavedTripStore
     private let now: @Sendable () -> Date
@@ -48,6 +49,9 @@ struct TripsListView: View {
                 }
             }
         }
+        .sheet(isPresented: $isMakingCollection) {
+            NewCollectionView(model: model)
+        }
         .confirmationDialog("Move to a collection", isPresented: isChoosing, titleVisibility: .visible, presenting: choosingFor) { row in
             collectionChoices(for: row)
         }
@@ -81,10 +85,25 @@ struct TripsListView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    isAddingTrip = true
+                // The one place new things are made. A trip's own menu and
+                // its swipe action can also start a collection, for that trip.
+                Menu {
+                    Button {
+                        isAddingTrip = true
+                    } label: {
+                        Label("New Trip", systemImage: Symbol.noTrips.rawValue)
+                    }
+                    .accessibilityIdentifier("trips.add.trip")
+                    Button {
+                        isMakingCollection = true
+                    } label: {
+                        Label("New Collection", systemImage: Symbol.newCollection.rawValue)
+                    }
+                    // A collection is made of trips, so it needs one.
+                    .disabled(model.rows.isEmpty)
+                    .accessibilityIdentifier("trips.add.collection")
                 } label: {
-                    Label("Add trip", systemImage: Symbol.add.rawValue)
+                    Label("Add", systemImage: Symbol.add.rawValue)
                 }
                 .accessibilityIdentifier("trips.add")
             }
@@ -285,6 +304,90 @@ struct TripsListView: View {
             }
         case .idle, .checking, .upToDate, .installed, .checkFailed:
             EmptyView()
+        }
+    }
+}
+
+/// Makes a collection: a name, and the trips to put in it.
+private struct NewCollectionView: View {
+    let model: TripsListModel
+    @State private var name = ""
+    @State private var chosen: Set<UUID> = []
+    @FocusState private var isNaming: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    private var canCreate: Bool { model.isCollectionName(name) && !chosen.isEmpty }
+
+    /// Set when the name is one a collection already has, in that
+    /// collection's spelling: the trips then join it.
+    private var existing: String? {
+        guard let meant = model.collection(named: name), model.collections.contains(meant) else { return nil }
+        return meant
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                        .focused($isNaming)
+                        .submitLabel(.done)
+                        .accessibilityIdentifier("collection.name")
+                } footer: {
+                    if let existing {
+                        Text("\(existing) already exists. The trips you choose are added to it.")
+                    }
+                }
+                Section("Trips") {
+                    ForEach(model.rows) { row in
+                        Button {
+                            if chosen.contains(row.id) {
+                                chosen.remove(row.id)
+                            } else {
+                                chosen.insert(row.id)
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    TripRowView(row: row)
+                                    if let current = row.trip.collection {
+                                        Text("In \(current) now")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Image(chosen.contains(row.id) ? .done : .notChosen)
+                                    .font(.title3)
+                                    .foregroundStyle(chosen.contains(row.id) ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                                    .accessibilityHidden(true)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(chosen.contains(row.id) ? .isSelected : [])
+                        .accessibilityIdentifier("collection.trip.\(row.id)")
+                    }
+                }
+            }
+            // The keyboard covers most of the trips: scrolling them puts it away.
+            .scrollDismissesKeyboard(.immediately)
+            .navigationTitle("New Collection")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(existing == nil ? "Create" : "Add") {
+                        model.makeCollection(name, of: chosen)
+                        dismiss()
+                    }
+                    .disabled(!canCreate)
+                    .accessibilityIdentifier("collection.create")
+                }
+            }
+            .onAppear { isNaming = true }
         }
     }
 }

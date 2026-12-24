@@ -45,6 +45,8 @@ enum Symbol: String, CaseIterable {
     case more = "ellipsis.circle"
     /// A row that opens a list of its own.
     case disclose = "chevron.right"
+    /// A row that can be ticked and is not. Ticked, it shows `done`.
+    case notChosen = "circle"
 }
 
 extension Mode {

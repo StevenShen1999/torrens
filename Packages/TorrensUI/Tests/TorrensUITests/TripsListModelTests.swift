@@ -294,6 +294,49 @@ import TorrensCore
         #expect(await store.all().map(\.collection) == ["Work", "Work"])
     }
 
+    @Test func aCollectionIsMadeOfSeveralTripsAtOnce() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip, midwayTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+
+        await model.makeCollection(" Work ", of: [trainTrip.id, midwayTrip.id]).value
+
+        #expect(model.collections == ["Work"])
+        #expect(model.sections.map(\.name) == [nil, "Work"])
+        #expect(model.sections[1].rows.map(\.id) == [trainTrip.id, midwayTrip.id])
+        #expect(await store.all().map(\.collection) == ["Work", nil, "Work"])
+    }
+
+    @Test func makingACollectionUnderANameInUseAddsToThatOne() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip, midwayTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+        await model.setCollection("Work", for: trainTrip.id).value
+        await model.setCollection("Weekend", for: busTrip.id).value
+
+        // Another case, and a trip that is in another collection now.
+        await model.makeCollection("work", of: [busTrip.id, midwayTrip.id]).value
+
+        #expect(model.collections == ["Work"])
+        #expect(await store.all().map(\.collection) == ["Work", "Work", "Work"])
+    }
+
+    @Test func aCollectionNeedsANameAndATrip() async throws {
+        let store = try await temporaryStore([trainTrip, busTrip])
+        let model = TripsListModel(session: session(), store: store, now: clock.read)
+        await model.load()
+
+        await model.makeCollection("   ", of: [trainTrip.id]).value
+        await model.makeCollection(nil, of: [trainTrip.id]).value
+        await model.makeCollection("Work", of: []).value
+        await model.makeCollection("Work", of: [UUID()]).value
+
+        #expect(model.collections.isEmpty)
+        #expect(await store.all().allSatisfy { $0.collection == nil })
+        #expect(!model.isCollectionName("  "))
+        #expect(model.isCollectionName(" Work "))
+    }
+
     @Test func aTripLeavesItsCollectionAndTheLastOneOutEndsIt() async throws {
         let store = try await temporaryStore([trainTrip, busTrip])
         let model = TripsListModel(session: session(), store: store, now: clock.read)

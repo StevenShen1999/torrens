@@ -144,6 +144,36 @@ final class TripsListModel {
         }
     }
 
+    /// Makes a collection of several trips at once: each goes into the
+    /// collection the name means, out of the one it was in. A name some
+    /// collection already has adds the trips to that one. Does nothing for
+    /// a blank name or without trips. Shows at once and saves in the
+    /// background.
+    @discardableResult
+    func makeCollection(_ text: String?, of ids: Set<UUID>) -> Task<Void, Never> {
+        guard let name = collection(named: text) else { return Task {} }
+        let moved = rows.indices.filter { ids.contains(rows[$0].id) && rows[$0].trip.collection != name }
+        guard !moved.isEmpty else { return Task {} }
+        let movedIDs = moved.map { rows[$0].id }
+        for index in moved {
+            rows[index].trip.collection = name
+        }
+        return Task {
+            do {
+                for id in movedIDs {
+                    try await store.setCollection(name, forTrip: id)
+                }
+            } catch {
+                await saveFailed(error)
+            }
+        }
+    }
+
+    /// Whether `text` would do as a collection's name.
+    func isCollectionName(_ text: String) -> Bool {
+        SavedTrip.collectionName(text) != nil
+    }
+
     /// Renames a collection. Another collection's name merges the two, and
     /// `nil` or a blank name takes the trips out of any collection: the
     /// trips themselves stay.

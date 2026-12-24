@@ -33,7 +33,9 @@ final class SmokeTests: XCTestCase {
 
         // Save a trip: City Station, found as a stop of the HILL line, to
         // Hilltop Station.
+        // The + button is a menu: a trip or a collection.
         tap("trips.add", in: app)
+        tap("trips.add.trip", in: app)
         let search = element("editor.search", in: app)
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
@@ -65,7 +67,9 @@ final class SmokeTests: XCTestCase {
 
         // From a bus stop in King St, found with its street type written
         // out, to Midway Station, which no service from there reaches.
+        // The + button is a menu: a trip or a collection.
         tap("trips.add", in: app)
+        tap("trips.add.trip", in: app)
         let search = element("editor.search", in: app)
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
@@ -109,7 +113,9 @@ final class SmokeTests: XCTestCase {
         let launched = Date()
         let app = try launch(at: "2027-01-03T20:59:15Z")
 
+        // The + button is a menu: a trip or a collection.
         tap("trips.add", in: app)
+        tap("trips.add.trip", in: app)
         let search = element("editor.search", in: app)
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
