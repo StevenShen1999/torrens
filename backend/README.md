@@ -140,7 +140,7 @@ A request for a few trips loads only the shards those trips fall in, never the w
 - A stop with no predicted arrival is not recorded. The publisher sends arrivals only.
 - Stops that passed before the poller first saw a trip are unknown and stay unrecorded.
 
-**The timetable** is this project's own published bundle (`schema/bundle.sql`). The poller reads the manifest at `https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json`, downloads the xz-compressed SQLite file it names, checks both SHA-256 values in the manifest, and keeps the file in `/tmp`.
+**The timetable** is this project's own published bundle (`schema/bundle.sql`). The poller reads the manifest at `https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json`, downloads the xz-compressed SQLite file it names, checks both SHA-256 values in the manifest, and keeps the file in `/tmp`.
 
 - It accepts bundle schema 1 or 2 and reads `meta`, `trip`, `route`, `pattern_stop` and `timing_offset`.
 - It looks for a new manifest every five minutes.
@@ -173,7 +173,37 @@ A request for a few trips loads only the shards those trips fall in, never the w
 3. When the new bundle is released, recording starts again from nothing. The first poll only notes what is listed.
 4. A trip recorded under both versions on one day keeps the newer record: the two number stops differently.
 
-The timetable workflow runs every hour, so each new static version costs an hour or two of history.
+The poller starts the timetable workflow when it sees the new version (next section), so each new static version costs a few minutes of history. Without the token for that, the workflow's own hourly schedule publishes the bundle, and the cost is an hour or two.
+
+## How a new timetable gets published
+
+The app reads the timetable bundle that `.github/workflows/timetable.yml` builds. The reader answers `409` for any other feed version, so from the moment upstream changes its static feed until the app has the new bundle, the app has no live data.
+
+The poller reads upstream's version every five minutes. When it differs from the version of the published bundle, the poller starts the workflow through GitHub's API (`publisher.py`):
+
+| Log field `publish` | Meaning |
+|---|---|
+| absent | The published bundle is built from upstream's feed, or one of the two versions is not known |
+| `started` | GitHub accepted the request. The fields `published` and `upstream` give the two versions. |
+| `waiting` | An attempt was made lately: nothing is sent |
+| `no token` | The parameter is missing or empty. The workflow's hourly schedule still runs. |
+| `failed: 401` and other numbers | GitHub refused; the number is its status. `401`: the token is wrong or has run out. `403` or `404`: it may not start workflows in this repository. |
+| `failed: no answer` | GitHub did not answer in 8 seconds |
+| `failed: the token cannot be read` | Systems Manager refused or failed |
+
+After a start it waits 30 minutes before starting another for the same version; after anything else, 5 minutes. A started run is noted in the feed table (`publish.attempt`), so a new copy of the poller does not start a second one. A `failed` outcome makes the poll's log line an `ERROR`.
+
+### The token
+
+A fine-grained personal access token for the repository, with the repository permission **Actions: Read and write** and nothing else. It lives in one Systems Manager parameter, a `SecureString` under the account's default key:
+
+```bash
+read -rs TOKEN && aws --profile <aws-profile> --region ap-southeast-2 ssm put-parameter --name /torrens-realtime/github-workflow-token --type SecureString --overwrite --value "$TOKEN"; unset TOKEN
+```
+
+The command waits without a prompt: paste the token and press Return. Read that way, the token is not shown and does not go into the shell's history.
+
+The poller's role may read that one parameter and no other. The token is read when a run is started, never kept, and never logged: an outcome is one of the fixed words above. GitHub tokens of this kind last a year at most. When it runs out the log says `failed: 401` and the hourly schedule takes over until a new one is stored with the same command.
 
 ### The history table
 
@@ -504,6 +534,7 @@ For both routes a delay is the last prediction before the stop left the feed, no
 | `torrens_realtime/stored.py` | The other implementation: reads the table; holds the positions lease logic and the table layout |
 | `torrens_realtime/poller.py` | Fetches the feeds and stores them; then hands each poll to the recorder |
 | `torrens_realtime/recorder.py` | Decides which predictions become recorded delays, and when a trip is written |
+| `torrens_realtime/publisher.py` | Starts the timetable workflow on GitHub when upstream has a new static feed |
 | `torrens_realtime/timetable.py` | Downloads, checks and reads the timetable bundle |
 | `torrens_realtime/history.py` | The history record, its packing, the history table and the reader's side of it |
 | `torrens_realtime/adelaide.py` | Service days in Adelaide |
@@ -517,7 +548,7 @@ For both routes a delay is the last prediction before the stop left the feed, no
 | `deploy.sh` | Deploys with the AWS CLI |
 | `tests/` | Unit tests; `tests/pb.py` builds protobuf bytes, `tests/bundle.py` builds a tiny timetable bundle and `tests/fakes.py` holds the in-memory tables |
 
-`boto3` is the only thing used that is not in the standard library. The Lambda runtime provides it; `store.py` imports it when a function first needs the table. It is never packaged and no test needs it.
+`boto3` is the only thing used that is not in the standard library. The Lambda runtime provides it; `store.py` imports it when a function first needs the table, and `publisher.py` when it first reads the token. It is never packaged and no test needs it.
 
 ## Test
 

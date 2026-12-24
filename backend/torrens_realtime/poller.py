@@ -14,6 +14,7 @@ in the log line.
 
 from . import shapes
 from .gtfsrt import Feed, StopTime, TripUpdate, decode_alerts, decode_trip_updates
+from .publisher import Publisher
 from .recorder import Recorder
 from .store import Record, Store, StoreError
 from .stored import (
@@ -123,11 +124,12 @@ def _last_poll(left: dict[str, Record]) -> Feed | None:
 
 
 class Poller:
-    def __init__(self, fetch: Fetch, clock: Clock, store: Store, history: History | None = None):
+    def __init__(self, fetch: Fetch, clock: Clock, store: Store, history: History | None = None, publisher: Publisher | None = None):
         self._fetch = fetch
         self._clock = clock
         self._store = store
         self._history = history
+        self._publisher = publisher
         self._first_run = True
         self._poll_now: Feed | None = None  # this run's trip updates, if they are new
         self._version: int | None = None  # upstream's static feed version, as last read
@@ -142,7 +144,8 @@ class Poller:
         Returns what happened to each feed: "stored", "skipped", "older copy",
         "fetch failed", "bad feed" or "store failed". A failure leaves the copy
         already in the table in place, and never stops the other feeds. With a
-        History, the result also says what the recorder did.
+        History, the result also says what the recorder did; with a Publisher,
+        whether the timetable workflow was started.
         """
         if minute is None:
             minute = int(self._clock() // POLL_SECONDS)
@@ -165,6 +168,12 @@ class Poller:
         if self._history is not None:
             # Last, and guarded: the live feeds are stored whatever happens here.
             report |= self._guarded(lambda: self._history.record(self._poll_now, self._version)) or {}
+        if self._publisher is not None:
+            # Guarded too: the feeds are stored and the delays recorded by now.
+            try:
+                report |= self._publisher.catch_up(self._version)
+            except Exception as error:
+                report |= {"publish": f"failed: {type(error).__name__}"}
         return report
 
     @staticmethod

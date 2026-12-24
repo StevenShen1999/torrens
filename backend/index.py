@@ -15,6 +15,9 @@ The reader gets its feeds in the way TORRENS_MODE says:
 
 With TORRENS_HISTORY_TABLE set, the poller records how late trips run and the
 reader serves it. Without it neither happens.
+
+With TORRENS_WORKFLOW_TOKEN_PARAMETER set, the poller starts the timetable
+workflow on GitHub when upstream has a new static feed (publisher.py).
 """
 
 import base64
@@ -30,6 +33,7 @@ from torrens_realtime.api import Api, Response
 from torrens_realtime.feeds import OnDemandFeeds
 from torrens_realtime.history import DynamoHistory, HistoryReader
 from torrens_realtime.poller import History, Poller
+from torrens_realtime.publisher import Publisher, parameter_reader
 from torrens_realtime.recorder import Recorder
 from torrens_realtime.store import DynamoStore
 from torrens_realtime.stored import POLL_SECONDS, StoredFeeds
@@ -125,15 +129,23 @@ def make_api(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, 
     raise ValueError(f"TORRENS_MODE must be one of {', '.join(MODES)}")
 
 
-def make_poller(environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, history_for=DynamoHistory, fetch_bundle=None):
-    """The poller, with the recorder if the environment names a history table."""
+def make_poller(
+    environ, fetch=http_fetch, clock=time.time, store_for=DynamoStore, history_for=DynamoHistory, fetch_bundle=None, token_for=parameter_reader, post=None
+):
+    """The poller, with the recorder if the environment names a history table,
+    and with the publisher if it names the parameter that holds the token."""
     store = store_for(environ["TORRENS_TABLE"])
     table = environ.get("TORRENS_HISTORY_TABLE")
-    history = None
-    if table:
+    parameter = environ.get("TORRENS_WORKFLOW_TOKEN_PARAMETER")
+    history = publisher = None
+    if table or parameter:
+        # One source for both: the bundle is downloaded once.
         timetables = TimetableSource(fetch, clock, fetch_bundle or bundle_fetcher(fetch))
-        history = History(timetables, Recorder(history_for(table)), store, clock)
-    return Poller(fetch, clock, store, history)
+        if table:
+            history = History(timetables, Recorder(history_for(table)), store, clock)
+        if parameter:
+            publisher = Publisher(timetables, store, clock, token_for(parameter), post)
+    return Poller(fetch, clock, store, history, publisher)
 
 
 _SCHEDULED = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):\d\d(?:\.\d+)?Z")
@@ -165,7 +177,7 @@ def make_poll(poller: Poller, log: Callable[[str], None] = print, timer: Callabl
             report = {"error": type(error).__name__}
         failed = any(
             (name in FEEDS and result not in ("stored", "skipped", "older copy"))
-            or (name in ("history", "error") and (name == "error" or str(result).startswith("failed")))
+            or (name in ("history", "publish", "error") and (name == "error" or str(result).startswith("failed")))
             for name, result in report.items()
         )
         line = {"level": "ERROR" if failed else "INFO", "poll": minute, "ms": round((timer() - started) * 1000), **report}

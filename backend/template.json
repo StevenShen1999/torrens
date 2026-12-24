@@ -421,6 +421,21 @@
                 }
               ]
             }
+          },
+          {
+            "PolicyName": "read-workflow-token",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "ssm:GetParameter",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${FunctionName}/github-workflow-token"
+                  }
+                }
+              ]
+            }
           }
         ]
       }
@@ -431,7 +446,7 @@
         "FunctionName": {
           "Fn::Sub": "${FunctionName}-poller"
         },
-        "Description": "Stores the latest copy of the publisher's real-time feeds once a minute, and records how late trips ran.",
+        "Description": "Stores the latest copy of the publisher's real-time feeds once a minute, records how late trips ran, and starts the timetable workflow when the static feed changes.",
         "Runtime": "python3.14",
         "Architectures": [
           "arm64"
@@ -462,6 +477,9 @@
             },
             "TORRENS_HISTORY_TABLE": {
               "Ref": "HistoryTable"
+            },
+            "TORRENS_WORKFLOW_TOKEN_PARAMETER": {
+              "Fn::Sub": "/${FunctionName}/github-workflow-token"
             }
           }
         },

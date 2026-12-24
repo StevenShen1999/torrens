@@ -18,7 +18,7 @@ from typing import Callable, NamedTuple
 
 from .upstream import Clock, Fetch
 
-MANIFEST_URL = "https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json"
+MANIFEST_URL = "https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json"
 SCHEMA_VERSIONS = (1, 2)  # the tables read here are the same in both
 MANIFEST_TTL_SECONDS = 300
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024  # compressed

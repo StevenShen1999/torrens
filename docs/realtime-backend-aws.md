@@ -64,7 +64,7 @@ The HTTP contract is the one design (d) served: `/v1/predictions`, `/v1/vehicles
 
 **Tradeoffs.**
 
-- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs history until the next bundle is released: up to an hour or two, since the timetable workflow runs hourly.
+- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs history until the next bundle is released: a few minutes when the poller starts the timetable workflow, an hour or two on the workflow's own hourly schedule.
 - Stops that passed before the poller first saw a trip are not recorded.
 - The history was first served day by day for up to 20 trips, and one answer could reach 3.6 MB. It is now a summary of at most 16 trips (70 KB at most) and a one-trip detail (75 KB at most). These are still the largest answers the backend gives, so the worst day of a flood at a guard of 1 is about US$8, against US$6 for the live routes alone. The details and the other numbers are in `backend/README.md`.
 

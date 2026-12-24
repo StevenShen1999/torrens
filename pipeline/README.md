@@ -259,7 +259,7 @@ manifest then names the new bundle.
 
 `unit tests -> check -> build (if changed) -> gh release create feed-<version>-v<schema> --latest`
 
-The app reads `https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json`
+The app reads `https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json`
 (`TORRENS_MANIFEST_URL` in `project.yml`).
 
 - The repository must be public. On a private one that URL returns 404, and

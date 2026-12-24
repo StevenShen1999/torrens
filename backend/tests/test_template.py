@@ -143,8 +143,19 @@ class TemplateTests(unittest.TestCase):
                     "Action": ["dynamodb:PutItem", "dynamodb:GetItem"],
                     "Resource": {"Fn::GetAtt": ["HistoryTable", "Arn"]},
                 },
+                # The token that starts the timetable workflow: that one parameter, read only.
+                {
+                    "Effect": "Allow",
+                    "Action": "ssm:GetParameter",
+                    "Resource": {
+                        "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${FunctionName}/github-workflow-token"
+                    },
+                },
             ],
         )
+
+    def test_the_reader_cannot_read_the_workflow_token(self):
+        self.assertFalse([s for s in self.statements("Role") if "ssm" in json.dumps(s)])
 
     def test_the_reader_cannot_write_the_history(self):
         on_history = [s for s in self.statements("Role") if s["Resource"] == {"Fn::GetAtt": ["HistoryTable", "Arn"]}]
@@ -267,7 +278,14 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(poller["Handler"], "index.poll")
         self.assertTrue(callable(index.poll))
         self.assertEqual(
-            poller["Environment"], {"Variables": {"TORRENS_TABLE": {"Ref": "Table"}, "TORRENS_HISTORY_TABLE": {"Ref": "HistoryTable"}}}
+            poller["Environment"],
+            {
+                "Variables": {
+                    "TORRENS_TABLE": {"Ref": "Table"},
+                    "TORRENS_HISTORY_TABLE": {"Ref": "HistoryTable"},
+                    "TORRENS_WORKFLOW_TOKEN_PARAMETER": {"Fn::Sub": "/${FunctionName}/github-workflow-token"},
+                }
+            },
         )
         self.assertLess(poller["Timeout"], 60)  # a run must end before the next one starts
         self.assertEqual(poller["Role"], {"Fn::GetAtt": ["PollerRole", "Arn"]})

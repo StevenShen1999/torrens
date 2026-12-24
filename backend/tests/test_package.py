@@ -31,6 +31,7 @@ class PackageTests(unittest.TestCase):
                 "torrens_realtime/history.py",
                 "torrens_realtime/plaintext.py",
                 "torrens_realtime/poller.py",
+                "torrens_realtime/publisher.py",
                 "torrens_realtime/recorder.py",
                 "torrens_realtime/shapes.py",
                 "torrens_realtime/store.py",

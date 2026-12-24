@@ -18,7 +18,7 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     # Where the app looks for the newest timetable: the latest release of the
     # repository that runs .github/workflows/timetable.yml.
-    TORRENS_MANIFEST_URL: "https://github.com/happyBirthdayLiza/torrens/releases/latest/download/manifest.json"
+    TORRENS_MANIFEST_URL: "https://github.com/StevenShen1999/torrens/releases/latest/download/manifest.json"
     # The live-data backend (see backend/README.md): its address without a
     # path. Empty here on purpose: this repository is public and the address
     # is not. Set it in Local.xcconfig; without it the app is timetable only.
