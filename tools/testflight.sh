@@ -119,6 +119,11 @@ fi
 
 # 4. Sign for distribution and upload. Xcode makes the distribution
 #    certificate and profile if the team has none yet.
+#
+#    Xcode packages the app with /usr/bin/rsync, which starts its other half
+#    by the name "rsync" from PATH. Another rsync found first there (Homebrew's,
+#    say) does not know Apple's options, and the export stops with "Copy
+#    failed". So this step sees the system's tools first.
 cat > "$OPTIONS" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -137,6 +142,6 @@ cat > "$OPTIONS" <<'PLIST'
 </dict>
 </plist>
 PLIST
-"${upload[@]}"
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" "${upload[@]}"
 
 echo "uploaded build $BUILD. It shows in App Store Connect, under TestFlight, once Apple has processed it."

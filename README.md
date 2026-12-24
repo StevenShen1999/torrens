@@ -128,11 +128,22 @@ What it needs:
 - **A team in the Apple Developer Program**, as `DEVELOPMENT_TEAM` in
   `Local.xcconfig`. A free personal team can archive but cannot upload.
 - **That team's account in Xcode** (Settings, Accounts), or an API key.
+- **An Apple Distribution certificate on this Mac**, if the team's name has a
+  character outside ASCII, such as an accent. Make one in Xcode: Settings,
+  Accounts, the team, Manage Certificates, "+", Apple Distribution. Without
+  one Xcode signs through Apple's cloud signing, which writes such a name into
+  the signature in a different Unicode form from the certificate's. The
+  signature then fails its own requirement and App Store Connect answers
+  "Invalid Signature" (error 90035). Seen on 24 December 2026 with Xcode 27.3.
 - **An app record in App Store Connect** with the bundle id
   `app.torrens.Torrens`.
 - **Both addresses in `Local.xcconfig`.** They are built into the app, so the
   script stops if either is missing. Anyone with the build can read them out
   of it.
+
+The upload step puts the system's tools first on `PATH`: Xcode packages the app
+with `/usr/bin/rsync`, and another `rsync` found before it (Homebrew's, say)
+makes the export stop with "Copy failed".
 
 The script also stops if the archive has no app icon, which App Store Connect
 refuses. The version shown to testers is `MARKETING_VERSION` in `project.yml`.
