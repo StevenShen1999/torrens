@@ -241,7 +241,7 @@ final class LiveTimesModel {
 /// Words for live times.
 enum LiveText {
     /// What the screens say when the backend is on a newer timetable.
-    static let outdatedNote = "Update the timetable to see live times"
+    static let outdatedNote = "Waiting for the new timetable to show live times"
     static let connectionAtRisk = "Connection at risk"
 
     /// "On time", "2 min late" or "1 min early".

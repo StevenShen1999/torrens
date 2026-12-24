@@ -253,7 +253,7 @@ import TorrensCore
         #expect(LiveText.line(departure: nil, arrival: time(late: 60)) == "Live · arrives 1 min late")
         #expect(LiveText.spokenClock(due, live: nil, locale: australia) == clock(10, 15))
         #expect(LiveText.spokenClock(due, live: time(late: -60), locale: australia) == "\(clock(10, 14)), live, 1 minute early")
-        #expect(LiveText.outdatedNote == "Update the timetable to see live times")
+        #expect(LiveText.outdatedNote == "Waiting for the new timetable to show live times")
         #expect(LiveText.connectionAtRisk == "Connection at risk")
     }
 }

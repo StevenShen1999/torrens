@@ -7,7 +7,10 @@ name: Timetable
 
 on:
   schedule:
-    - cron: "17 */6 * * *" # every 6 hours, off the hour to avoid the busiest slot
+    # Every hour, off the hour to avoid the busiest slot. The live backend
+    # follows a new feed at once and has no live times for the old one, so
+    # the wait for this run is time without live times in the app.
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       max_trip_drop:

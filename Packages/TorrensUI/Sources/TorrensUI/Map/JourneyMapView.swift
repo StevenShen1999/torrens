@@ -7,11 +7,13 @@ import TorrensCore
 struct JourneyMapView: View {
     @State private var model: JourneyMapModel
     @Environment(\.scenePhase) private var scenePhase
+    private let session: TimetableSession
 
     /// `RootView` creates the map with exactly these arguments. The map reads
     /// the session's timetable once: it keeps what it loaded if a newer
     /// timetable is installed while it is on screen.
     init(journey: Journey, session: TimetableSession, live: (any LiveQuerying)?, now: @escaping @Sendable () -> Date) {
+        self.session = session
         _model = State(
             initialValue: JourneyMapModel(journey: journey, timetable: session.timetable, live: live, now: now, location: SystemLocationAuthority()))
     }
@@ -36,6 +38,7 @@ struct JourneyMapView: View {
             await model.pollVehicles()
         }
         .onAppear { model.userLocation.start() }
+        .catchingUp(session, when: model.needsNewTimetable)
     }
 }
 

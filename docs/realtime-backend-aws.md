@@ -64,7 +64,7 @@ The HTTP contract is the one design (d) served: `/v1/predictions`, `/v1/vehicles
 
 **Tradeoffs.**
 
-- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs up to six hours of history, until the next bundle is released.
+- Recording needs this project's timetable bundle to be upstream's current version. Each new static version costs history until the next bundle is released: up to an hour or two, since the timetable workflow runs hourly.
 - Stops that passed before the poller first saw a trip are not recorded.
 - The history was first served day by day for up to 20 trips, and one answer could reach 3.6 MB. It is now a summary of at most 16 trips (70 KB at most) and a one-trip detail (75 KB at most). These are still the largest answers the backend gives, so the worst day of a flood at a guard of 1 is about US$8, against US$6 for the live routes alone. The details and the other numbers are in `backend/README.md`.
 
@@ -243,7 +243,7 @@ Guards, strongest first:
 4. Hand-written decoder, or the `protobuf` package? I recommend hand-written.
 5. Should the first release include `service_alerts` and `vehicle_positions`? I recommend alerts now and positions later.
 6. Tell the publisher about the backend? Its terms are silent on re-serving, so a short note is a courtesy.
-7. After a new static release the app's bundle can be six hours behind, and the backend answers `409` until it updates. Is that gap acceptable?
+7. After a new static release the app's bundle is behind until the hourly timetable workflow has published the new one, and the backend answers `409` until the app has it. The app fetches it by itself on a `409`. Is that gap acceptable?
 
 ## Not verified
 

@@ -59,9 +59,26 @@ struct ConnectionRiskNote: View {
     }
 }
 
+extension View {
+    /// While `isOutdated` (the live backend is on a newer timetable than
+    /// the one installed), has the session fetch the new timetable: now, and
+    /// again every so often until it is out. Live times come back by
+    /// themselves once it is installed.
+    func catchingUp(_ session: TimetableSession, when isOutdated: Bool) -> some View {
+        task(id: isOutdated) {
+            guard isOutdated else { return }
+            while !Task.isCancelled {
+                await session.catchUp()
+                try? await Task.sleep(for: .seconds(TimetableSession.catchUpInterval))
+            }
+        }
+    }
+}
+
 /// The one quiet line a screen shows when the backend is on a newer
-/// timetable than the one installed. It opens the About screen, where the
-/// timetable is updated.
+/// timetable than the one installed. The app fetches the new timetable by
+/// itself as soon as it is out; the line opens the About screen, which
+/// shows how that is going.
 struct LiveNoteLink: View {
     var body: some View {
         NavigationLink(value: Destination.about) {

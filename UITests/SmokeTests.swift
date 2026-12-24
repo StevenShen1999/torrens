@@ -4,9 +4,10 @@ import XCTest
 /// the mini timetable (see `Packages/TorrensKit/Tests/Fixtures/README.md`).
 final class SmokeTests: XCTestCase {
     /// Starts the app on the mini timetable with nothing saved, at 07:15 in
-    /// Adelaide on Monday 4 January 2027.
+    /// Adelaide on Monday 4 January 2027 unless `now` (ISO 8601) says
+    /// otherwise. The app's clock ticks on from there.
     @MainActor
-    private func launch() throws -> XCUIApplication {
+    private func launch(at now: String = "2027-01-03T20:45:00Z") throws -> XCUIApplication {
         let stateDirectory = FileManager.default.temporaryDirectory
             .appending(path: "torrens-uitest-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
@@ -17,7 +18,10 @@ final class SmokeTests: XCTestCase {
         app.launchEnvironment = [
             "TORRENS_STATE_DIR": stateDirectory.path,
             "TORRENS_BUNDLE_PATH": timetable.path,
-            "TORRENS_NOW": "2027-01-03T20:45:00Z",
+            "TORRENS_NOW": now,
+            // No update server: the app would otherwise fetch the real
+            // timetable and put it in place of the mini one.
+            "TORRENS_MANIFEST_URL": "",
         ]
         app.launch()
         return app
@@ -88,11 +92,46 @@ final class SmokeTests: XCTestCase {
         first.tap()
         XCTAssertTrue(element("journey.leg.0", in: app).waitForExistence(timeout: 5))
         XCTAssertTrue(element("journey.leg.1", in: app).exists)
-        XCTAssertTrue(element("journey.leg.2", in: app).exists)
+        // On a short screen the last leg is below the fold, and a list only
+        // has the rows near the screen.
+        let last = element("journey.leg.2", in: app)
+        if !last.exists { app.swipeUp() }
+        XCTAssertTrue(last.waitForExistence(timeout: 5))
 
         // And its map opens. The system may ask about location on top of it.
         tap("journey.map", in: app)
         XCTAssertTrue(element("map.view", in: app).waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    func testTheBoardIsCurrentAfterTimeInTheBackground() throws {
+        // 07:29:15, 45 seconds before the first train.
+        let launched = Date()
+        let app = try launch(at: "2027-01-03T20:59:15Z")
+
+        tap("trips.add", in: app)
+        let search = element("editor.search", in: app)
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("hill")
+        tap("editor.line.HILL", in: app)
+        tap("editor.place.100", in: app)
+        tap("editor.place.501", in: app)
+        tap("editor.save", in: app)
+        tap("trips.row.0", in: app)
+        XCTAssertTrue(element("board.row.0", in: app).waitForExistence(timeout: 5))
+
+        // Leave the app until the 07:30 train has gone, then come back.
+        XCUIDevice.shared.press(.home)
+        let remaining = launched.addingTimeInterval(60).timeIntervalSinceNow
+        if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
+        app.activate()
+
+        // The board lists what runs now: the 08:00 train first.
+        let first = element("board.row.0", in: app)
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        let showsEight = NSPredicate(format: "label CONTAINS '8:00'")
+        wait(for: [expectation(for: showsEight, evaluatedWith: first)], timeout: 10)
     }
 
     @MainActor

@@ -103,7 +103,7 @@ enum MapNote: Equatable, Sendable, CaseIterable {
         switch self {
         case .routeUnavailable: "This journey can't be drawn on the map."
         case .liveUnavailable: "Live vehicle positions aren't available right now."
-        case .timetableOutdated: "Update the timetable to see live vehicle positions."
+        case .timetableOutdated: "Waiting for the new timetable to show live vehicle positions."
         }
     }
 }
@@ -159,6 +159,9 @@ final class JourneyMapModel {
     /// When `reported` was received.
     private var reportedAt: Date?
     private var liveNote: MapNote?
+    /// The backend is on a newer timetable than the map's: there are no
+    /// vehicles until the app has it too.
+    var needsNewTimetable: Bool { liveNote == .timetableOutdated }
     private var hasNothingToDraw = false
 
     /// - Parameters:

@@ -255,7 +255,7 @@ manifest then names the new bundle.
 
 ## The release workflow
 
-`.github/workflows/timetable.yml` runs every 6 hours and on manual dispatch:
+`.github/workflows/timetable.yml` runs every hour and on manual dispatch:
 
 `unit tests -> check -> build (if changed) -> gh release create feed-<version>-v<schema> --latest`
 

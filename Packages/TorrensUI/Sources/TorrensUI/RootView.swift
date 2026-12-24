@@ -48,6 +48,36 @@ enum Destination: Hashable {
     case about
 }
 
+extension Destination {
+    /// How long after its timetabled arrival a journey may still be on its
+    /// way. The screens have live times only while the feed lists the trip,
+    /// so this allows for a very late vehicle.
+    static let finishedAfter: TimeInterval = 30 * 60
+
+    /// When what the screen shows is over, by the timetable. `nil` for a
+    /// screen that is not about one journey.
+    private var ends: Date? {
+        switch self {
+        case .journey(let journey), .map(let journey): journey.arrival
+        case .service(let departure): departure.arrival
+        case .board, .alerts, .about: nil
+        }
+    }
+
+    /// Whether the screen shows a journey that ended long enough ago that
+    /// nothing on it can still be happening.
+    func isFinished(at date: Date) -> Bool {
+        guard let ends else { return false }
+        return date.timeIntervalSince(ends) > Self.finishedAfter
+    }
+
+    /// `path` up to its first finished screen. That screen goes, and so do
+    /// the ones opened from it.
+    static func current(_ path: [Destination], at date: Date) -> [Destination] {
+        Array(path.prefix { !$0.isFinished(at: date) })
+    }
+}
+
 /// What a list of service alerts is about.
 struct AlertScope: Hashable {
     /// GTFS route ids.
@@ -73,6 +103,8 @@ struct AlertScope: Hashable {
 struct HomeView: View {
     @State private var session: TimetableSession
     @State private var path: [Destination] = []
+    @State private var absence = Absence()
+    @Environment(\.scenePhase) private var scenePhase
     private let store: SavedTripStore
     /// `nil` when no backend is set: screens then hide their live parts.
     private let live: (any LiveQuerying)?
@@ -82,7 +114,7 @@ struct HomeView: View {
         self.now = now
         store = services.savedTrips
         live = services.live
-        let session = TimetableSession(timetable: timetable, updater: services.updater) { url in
+        let session = TimetableSession(timetable: timetable, updater: services.updater, now: now) { url in
             try services.openTimetable(at: url)
             guard let opened = services.timetable else { throw TorrensError.corruptBundle("The timetable did not open.") }
             return opened
@@ -111,6 +143,9 @@ struct HomeView: View {
                 }
         }
         .task { await openRequestedScreen() }
+        .onChange(of: scenePhase) { _, phase in
+            if absence.endsLong(with: phase, at: now()) { comeBack() }
+        }
         .onChange(of: session.revision) {
             // A journey, a service and a map are made of the replaced
             // timetable's trip ids, which mean something else in the new
@@ -122,6 +157,19 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    /// The app is active again after a long time in the background. Each
+    /// screen asks for its own data again whenever the app becomes active;
+    /// this is what only a long absence calls for.
+    private func comeBack() {
+        // A journey that ended a while ago has nothing left to show. Back to
+        // the screen under it, usually the board, which lists what runs now.
+        let current = Destination.current(path, at: now())
+        if current.count != path.count { path = current }
+        // An app left open for days would otherwise never hear of a new
+        // timetable. The session decides whether it is time to ask.
+        Task { await session.checkQuietly() }
     }
 
     /// For development and UI tests: with `TORRENS_OPEN` set to `journey`,

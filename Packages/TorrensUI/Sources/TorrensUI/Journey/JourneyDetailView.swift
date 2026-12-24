@@ -62,6 +62,7 @@ struct JourneyDetailView: View {
             // trip ids mean nothing to the new one.
             model.liveTimes?.retire()
         }
+        .catchingUp(session, when: model.needsNewTimetable)
     }
 
     @ViewBuilder

@@ -205,7 +205,7 @@ import TorrensCore
         let model = TripsListModel(session: session, store: store, now: clock.read)
 
         await model.load()
-        await session.checkQuietly()
+        await session.check()
         #expect(session.update == .available(feedVersion: 9002, bytes: 2_400_000))
         #expect(model.rows.map(\.isAvailable) == [true, true])
 

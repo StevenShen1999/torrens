@@ -173,7 +173,7 @@ A request for a few trips loads only the shards those trips fall in, never the w
 3. When the new bundle is released, recording starts again from nothing. The first poll only notes what is listed.
 4. A trip recorded under both versions on one day keeps the newer record: the two number stops differently.
 
-The timetable workflow runs every six hours, so each new static version costs up to six hours of history.
+The timetable workflow runs every hour, so each new static version costs an hour or two of history.
 
 ### The history table
 

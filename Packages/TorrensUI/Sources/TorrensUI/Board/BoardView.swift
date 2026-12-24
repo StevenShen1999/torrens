@@ -72,6 +72,7 @@ struct BoardView: View {
         .onChange(of: session.revision) {
             Task { await model.use(timetable: session.timetable) }
         }
+        .catchingUp(session, when: model.liveTimes.needsNewTimetable)
         .alert("Couldn't reverse this trip", isPresented: hasError) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -172,22 +173,22 @@ struct BoardView: View {
         }
         if model.canShowMore || model.isShowingMore {
             Section {
-                Button {
-                    Task { await model.showMore() }
-                } label: {
-                    // The wheel says the tap was taken: finding journeys
-                    // with changes takes a moment.
-                    HStack(spacing: 8) {
-                        Text(model.isShowingMore ? "Finding later journeys…" : "Show later journeys")
-                        Spacer(minLength: 0)
-                        if model.isShowingMore {
-                            ProgressView()
-                                .accessibilityHidden(true)
-                        }
-                    }
+                // The end of the list fetches the next journeys by coming
+                // on screen. A page is ten rows, more than a screen, so the
+                // new rows push this one out of view and it is not asked
+                // again until the user scrolls down to it.
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .accessibilityHidden(true)
+                    Text("Finding later journeys…")
+                        .foregroundStyle(.secondary)
                 }
-                .disabled(model.isShowingMore)
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
                 .accessibilityIdentifier("board.more")
+                .onAppear {
+                    Task { await model.showMore() }
+                }
             }
         }
     }

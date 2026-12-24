@@ -7,6 +7,7 @@ struct ServiceDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     private let session: TimetableSession
+    private let now: @Sendable () -> Date
 
     /// `RootView` creates the screen with exactly these arguments. The
     /// service is read from the session's timetable as it is now, and live
@@ -15,6 +16,7 @@ struct ServiceDetailView: View {
     ///   then shows the timetable alone.
     init(departure: Departure, session: TimetableSession, live: (any LiveQuerying)?, now: @escaping @Sendable () -> Date) {
         self.session = session
+        self.now = now
         let liveTimes = LiveTimesModel(timetable: session.timetable, live: live, now: now)
         _model = State(initialValue: ServiceDetailModel(departure: departure, timetable: session.timetable, liveTimes: liveTimes))
     }
@@ -23,6 +25,9 @@ struct ServiceDetailView: View {
     @State private var scrolledTo: Int?
     /// Once the user has scrolled, the screen stays where they put it.
     @State private var userHasScrolled = false
+    @State private var absence = Absence()
+    /// The top of the screen, to scroll back to.
+    private static let topID = "detail.top"
 
     var body: some View {
         // A scroll view, not a list: the stops are one block with a line
@@ -33,6 +38,7 @@ struct ServiceDetailView: View {
                     card {
                         header
                             .padding(.vertical, 10)
+                            .id(Self.topID)
                         if model.needsNewTimetable {
                             Divider()
                             LiveNoteLink()
@@ -65,6 +71,27 @@ struct ServiceDetailView: View {
                     }
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                // Back after a long time: where the user left the screen is
+                // no longer where the vehicle is. Go to the user's part of
+                // the trip as it is known now, and follow the vehicle again
+                // once the live times are back.
+                guard absence.endsLong(with: phase, at: now()) else { return }
+                userHasScrolled = false
+                scrolledTo = nil
+                Task { @MainActor in
+                    // After the live model has dropped the times from before
+                    // the absence, which it does as it starts asking again.
+                    await Task.yield()
+                    let target = model.scrollTarget
+                    scrolledTo = target
+                    if let target {
+                        proxy.scrollTo(target, anchor: .top)
+                    } else {
+                        proxy.scrollTo(Self.topID, anchor: .top)
+                    }
+                }
+            }
         }
         .navigationTitle("Service")
         .navigationBarTitleDisplayMode(.inline)
@@ -89,6 +116,7 @@ struct ServiceDetailView: View {
             // trip id means nothing to the new one.
             model.liveTimes?.retire()
         }
+        .catchingUp(session, when: model.needsNewTimetable)
     }
 
     /// A block of content on the grouped background, as a list section is.
